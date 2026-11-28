@@ -1,0 +1,63 @@
+{
+  "name": "openlingxing",
+  "version": "0.1.0",
+  "description": "Open-source cross-border e-commerce ERP for Amazon and multi-platform sellers: operations, supply chain, finance, advertising, BI and AI.",
+  "keywords": [
+    "erp",
+    "amazon",
+    "cross-border",
+    "ecommerce",
+    "supply-chain",
+    "fba",
+    "ads",
+    "finance",
+    "bi",
+    "self-hosted"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "dev": "concurrently -k -n server,web -c yellow,cyan \"npm:dev:server\" \"npm:dev:web\"",
+    "dev:server": "node --watch-path=server --watch-path=shared server/src/index.ts",
+    "dev:web": "vite -c web/vite.config.ts",
+    "build": "vite build -c web/vite.config.ts",
+    "start": "node server/src/index.ts",
+    "cli": "node server/src/cli.ts",
+    "seed": "node server/src/cli.ts seed --reset",
+    "typecheck": "tsc -p tsconfig.server.json && tsc -p web/tsconfig.json",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "check": "npm run typecheck && npm run test && npm run build"
+  },
+  "dependencies": {
+    "@ant-design/icons": "^6.3.4",
+    "@ant-design/v5-patch-for-react-19": "^1.0.3",
+    "@hono/node-server": "^2.1.11",
+    "@tanstack/react-query": "^5.108.4",
+    "antd": "^5.29.3",
+    "dayjs": "^1.11.23",
+    "echarts": "^6.1.0",
+    "echarts-for-react": "^3.1.0",
+    "fflate": "^0.8.3",
+    "hono": "^4.13.23",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-router-dom": "^7.18.7",
+    "zod": "^4.6.7",
+    "zustand": "^5.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^25.9.12",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.0",
+    "concurrently": "^9.2.1",
+    "playwright": "^1.65.1",
+    "typescript": "~5.9.3",
+    "vite": "^8.4.0",
+    "vitest": "^5.1.2"
+  }
+}

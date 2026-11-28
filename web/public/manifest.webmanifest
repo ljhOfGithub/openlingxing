@@ -1,0 +1,10 @@
+{
+  "name": "openlingxing",
+  "short_name": "openlingxing",
+  "description": "跨境电商 ERP",
+  "start_url": "/m",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#2563eb",
+  "icons": [{ "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }]
+}

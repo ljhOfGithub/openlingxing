@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 300" role="img" aria-label="Yoga Mat">
+  <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fce7f3"/><stop offset="1" stop-color="#f472b6"/></linearGradient></defs>
+  <rect width="300" height="300" fill="url(#g)"/>
+  <circle cx="150" cy="128" r="62" fill="#be185d" opacity="0.9"/>
+  <text x="150" y="150" text-anchor="middle" font-family="Inter,Segoe UI,PingFang SC,sans-serif" font-size="44" font-weight="700" fill="#fff">YM</text>
+  <text x="150" y="238" text-anchor="middle" font-family="Inter,Segoe UI,PingFang SC,sans-serif" font-size="18" font-weight="600" fill="#be185d">Yoga Mat</text>
+  <text x="150" y="262" text-anchor="middle" font-family="Inter,Segoe UI,PingFang SC,sans-serif" font-size="12" fill="#be185d" opacity="0.7">SH-YG01</text>
+</svg>

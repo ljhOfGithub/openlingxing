@@ -1,0 +1,33 @@
+# dependencies
+node_modules/
+
+# build output
+web/dist/
+dist/
+
+# runtime data (SQLite database, uploads)
+data/*
+!data/.gitkeep
+uploads/
+
+# environment & secrets
+.env
+.env.local
+*.pem
+
+# logs
+*.log
+npm-debug.log*
+
+# test & coverage
+coverage/
+.vitest/
+test-results/
+playwright-report/
+screenshots/
+
+# editor / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
