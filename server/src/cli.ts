@@ -21,7 +21,9 @@ const flag = (name: string): string | undefined => {
 };
 
 const db = new Db(openDatabase(config.dbPath));
-const modules = await loadModules();
+// OLX_MODULES=purchase,inventory restricts the run to a subset of modules (used while developing one module in isolation)
+const only = process.env.OLX_MODULES ? process.env.OLX_MODULES.split(',').map((m) => m.trim()).filter(Boolean) : undefined;
+const modules = await loadModules(only);
 db.register(coreTables);
 for (const m of modules) db.register(m.tables);
 db.migrate();
