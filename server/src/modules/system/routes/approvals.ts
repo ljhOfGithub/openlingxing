@@ -142,7 +142,7 @@ approvals.get('/instances/:id', requirePerm('home:approval:read'), (c) => {
 approvals.post('/tasks/:id/decide', requirePerm('home:approval:approve'), async (c) => {
   const db = c.get('db');
   const body = await parseBody(c, z.object({ decision: z.enum(['approved', 'rejected']), comment: z.string().optional() }));
-  const before = db.get<{ instance_id: number; initiator_id: number | null }>('SELECT instance_id, initiator_id FROM approval_tasks WHERE id = ?', idParam(c));
+  const before = db.get<{ instance_id: number; initiator_id: number | null }>('SELECT t.instance_id, i.initiator_id FROM approval_tasks t JOIN approval_instances i ON i.id = t.instance_id WHERE t.id = ?', idParam(c));
   const instance = decide(db, c.get('user'), idParam(c), body.decision, body.comment);
   if (before && before.initiator_id && instance.status !== 'pending') {
     notify(db, [before.initiator_id], { title: `审批${instance.status === 'approved' ? '通过' : '被驳回'}：${instance.title}`, type: 'approval', level: instance.status === 'approved' ? 'info' : 'warn', link: '/approvals' });

@@ -1,5 +1,5 @@
 import type { SeedContext, SeedDef } from '../../db/seed.ts';
-import { postMovement } from './stock.ts';
+import { postMovement, postMovements } from './stock.ts';
 
 /**
  * 仓库 / 库位 / 期初库存（带成本批次）.
@@ -95,8 +95,104 @@ const seed: SeedDef = {
         }
       }
     }
+
+    seedDocuments(ctx, whId, zhao);
   },
 };
+
+/** 演示单据：出入库 / 调拨 / 盘点 / 调整 / 质检 / AWD —— 全部真实过账。 */
+function seedDocuments(ctx: SeedContext, whId: Record<string, number>, userId: number | null): void {
+  const { db, rng, today } = ctx;
+  const skus = db.all<{ id: number; qty: number }>('SELECT sku_id AS id, available AS qty FROM stock WHERE warehouse_id = ? AND available > 80 ORDER BY sku_id', whId['SZ-QH']!);
+  const pick = () => rng.pick(skus);
+  const at = (daysAgo: number) => `${addDays(today, -daysAgo)}T${String(rng.int(8, 17)).padStart(2, '0')}:${String(rng.int(0, 59)).padStart(2, '0')}:00.000Z`;
+  const user = { id: userId ?? 1, via: 'session' } as never;
+
+  // 调拨单：深圳前海仓 → 东莞常平仓 / 美国海外仓
+  const transferDefs: Array<[string, string, number]> = [
+    ['in_transit', 'DG-CL', 2],
+    ['received', 'DG-CL', 12],
+    ['received', 'US-NJ', 25],
+    ['approved', 'US-LA', 4],
+    ['pending_approval', 'DE-FRA', 1],
+    ['received', 'US-LA', 40],
+  ];
+  transferDefs.forEach(([status, toCode, daysAgo], i) => {
+    const items = rng.pickMany(skus, rng.int(1, 3)).map((s) => ({ sku_id: s.id, qty: Math.min(s.qty / 4, rng.int(10, 60)), unit_cost: db.get<{ unit_cost: number }>('SELECT unit_cost FROM skus WHERE id = ?', s.id)!.unit_cost }));
+    const row = db.insert<{ id: number }>('transfer_orders', { doc_no: `DB2611${String(i + 1).padStart(3, '0')}`, status: 'draft', from_warehouse_id: whId['SZ-QH'], to_warehouse_id: whId[toCode], items, category: toCode.startsWith('US') || toCode.startsWith('DE') ? 'overseas' : 'transfer', reason: toCode.startsWith('US') || toCode.startsWith('DE') ? '海外仓备货' : '仓间调拨', created_by: userId, notes: '', created_at: at(daysAgo + 6) } as Record<string, unknown>);
+    if (status === 'draft' || status === 'pending_approval' || status === 'approved') {
+      db.run("UPDATE transfer_orders SET status = ?, approved_at = ? WHERE id = ?", status, status === 'pending_approval' ? null : at(daysAgo + 5), row.id);
+      return;
+    }
+    postMovements(db, items.map((it) => ({ sku_id: it.sku_id, warehouse_id: whId['SZ-QH']!, qty: -it.qty, type: 'transfer_out', ref_type: 'transfer_orders', ref_id: row.id, occurred_at: at(daysAgo + 4), created_by: userId, remark: '调拨出库' })));
+    if (status === 'received') {
+      postMovements(db, items.map((it) => ({ sku_id: it.sku_id, warehouse_id: whId[toCode]!, qty: it.qty, type: 'transfer_in', ref_type: 'transfer_orders', ref_id: row.id, unit_cost: it.unit_cost, occurred_at: at(daysAgo), created_by: userId, remark: '调拨入库' })));
+      db.run("UPDATE transfer_orders SET status = 'received', approved_at = ?, shipped_at = ?, received_at = ? WHERE id = ?", at(daysAgo + 5), at(daysAgo + 4), at(daysAgo), row.id);
+    } else {
+      db.run("UPDATE transfer_orders SET status = 'in_transit', approved_at = ?, shipped_at = ?, tracking_no = ? WHERE id = ?", at(daysAgo + 5), at(daysAgo + 4), `TR${rng.int(100000000, 999999999)}`, row.id);
+      for (const it of items) db.run('UPDATE stock SET in_transit = in_transit + ? WHERE sku_id = ? AND warehouse_id = ?', it.qty, it.sku_id, whId[toCode]!);
+    }
+  });
+
+  // 其他入库 / 出库单
+  for (let i = 0; i < 4; i++) {
+    const s = pick();
+    const qty = rng.int(5, 40);
+    const row = db.insert<{ id: number }>('stock_in_orders', { doc_no: `RK2611${String(i + 1).padStart(3, '0')}`, status: 'posted', warehouse_id: whId['SZ-QH'], category: rng.pick(['purchase_return', 'return', 'other']), reason: rng.pick(['供应商补发', '买家退货入库', '样品退回']), items: [{ sku_id: s.id, qty }], created_by: userId, posted_at: at(rng.int(3, 40)) });
+    postMovement(db, { sku_id: s.id, warehouse_id: whId['SZ-QH']!, qty, type: 'other_in', ref_type: 'stock_in_orders', ref_id: row.id, occurred_at: at(rng.int(3, 40)), created_by: userId });
+  }
+  for (let i = 0; i < 4; i++) {
+    const s = pick();
+    const qty = rng.int(2, 15);
+    const row = db.insert<{ id: number }>('stock_out_orders', { doc_no: `CK2611${String(i + 1).padStart(3, '0')}`, status: i === 3 ? 'pending_approval' : 'posted', warehouse_id: whId['SZ-QH'], category: rng.pick(['sample', 'use', 'loss']), reason: rng.pick(['拍摄样品', '运营领用', '包装破损']), items: [{ sku_id: s.id, qty }], created_by: userId, posted_at: i === 3 ? null : at(rng.int(2, 30)) });
+    if (i < 3) postMovement(db, { sku_id: s.id, warehouse_id: whId['SZ-QH']!, qty: -qty, type: 'other_out', ref_type: 'stock_out_orders', ref_id: row.id, occurred_at: at(rng.int(2, 30)), created_by: userId });
+  }
+
+  // 库存调整单（已过账 + 待审批）
+  for (let i = 0; i < 5; i++) {
+    const s = pick();
+    const delta = rng.chance(0.5) ? -rng.int(1, 6) : rng.int(1, 6);
+    const row = db.insert<{ id: number }>('adjustment_orders', { doc_no: `TZ2611${String(i + 1).padStart(3, '0')}`, status: i === 4 ? 'pending_approval' : 'posted', warehouse_id: whId['SZ-QH'], category: rng.pick(['damage', 'loss', 'system']), reason: rng.pick(['运输破损', '盘点差异校正', '系统数量校正']), items: [{ sku_id: s.id, qty: delta }], created_by: userId, posted_at: i === 4 ? null : at(rng.int(5, 50)) });
+    if (i < 4) postMovement(db, { sku_id: s.id, warehouse_id: whId['SZ-QH']!, qty: delta, type: 'adjust', ref_type: 'adjustment_orders', ref_id: row.id, occurred_at: at(rng.int(5, 50)), created_by: userId });
+  }
+
+  // 盘点单：2 张已完成（含差异）、1 张盘点中、1 张待盘点
+  for (let i = 0; i < 4; i++) {
+    const lines = rng.pickMany(skus, rng.int(4, 8));
+    const items = lines.map((s) => ({ sku_id: s.id, system_qty: s.qty, counted_qty: i < 2 ? Math.max(0, s.qty + rng.pick([-2, -1, 0, 0, 1, 2])) : i === 2 ? (rng.chance(0.5) ? s.qty : null) : null }));
+    const row = db.insert<{ id: number }>('stocktaking_orders', { doc_no: `PD2611${String(i + 1).padStart(3, '0')}`, warehouse_id: whId[i % 2 === 0 ? 'SZ-QH' : 'DG-CL']!, status: i < 2 ? 'completed' : i === 2 ? 'counting' : 'pending', items, started_at: i === 3 ? null : at(i + 1), completed_at: i < 2 ? at(i) : null, counted_by: i === 3 ? null : userId, total_items: items.length, diff_items: items.filter((it) => it.counted_qty !== null && it.counted_qty !== it.system_qty).length, diff_rate: 0 });
+    db.run('UPDATE stocktaking_orders SET diff_rate = ROUND(diff_items * 1.0 / total_items, 4) WHERE id = ?', row.id);
+    if (i < 2) {
+      const wh = whId[i % 2 === 0 ? 'SZ-QH' : 'DG-CL']!;
+      postMovements(db, items.filter((it) => it.counted_qty !== it.system_qty).map((it) => ({ sku_id: it.sku_id, warehouse_id: wh, qty: (it.counted_qty as number) - it.system_qty, type: (it.counted_qty as number) > it.system_qty ? 'count_gain' : 'count_loss', ref_type: 'stocktaking_orders', ref_id: row.id, occurred_at: at(i), created_by: userId, remark: '盘点差异' })));
+    }
+  }
+
+  // 质检：待检 / 合格 / 部分不合格
+  for (let i = 0; i < 8; i++) {
+    const s = pick();
+    const qty = rng.int(10, 60);
+    const status = i < 3 ? 'pending' : i < 6 ? 'passed' : 'partial';
+    const failed = status === 'partial' ? rng.int(1, Math.floor(qty / 3)) : 0;
+    const wh = whId['SZ-QH']!;
+    postMovement(db, { sku_id: s.id, warehouse_id: wh, qty: -qty, type: 'other_out', ref_type: 'quality_check', ref_id: 0, occurred_at: at(i + 1), created_by: userId, remark: '待检' });
+    postMovement(db, { sku_id: s.id, warehouse_id: wh, qty, type: 'other_in', bucket: 'locked', ref_type: 'quality_check', ref_id: 0, occurred_at: at(i + 1), created_by: userId, remark: '待检' });
+    const row = db.insert<{ id: number }>('quality_checks', { qc_no: `QC2611${String(i + 1).padStart(3, '0')}`, warehouse_id: wh, sku_id: s.id, qty, passed_qty: status === 'pending' ? 0 : qty - failed, failed_qty: failed, status, source_type: 'purchase_order', inspector_id: status === 'pending' ? null : userId, inspected_at: status === 'pending' ? null : at(i), notes: '' });
+    if (status !== 'pending') {
+      postMovement(db, { sku_id: s.id, warehouse_id: wh, qty: -qty, type: 'other_out', bucket: 'locked', ref_type: 'quality_check', ref_id: row.id, occurred_at: at(i), created_by: userId });
+      postMovement(db, { sku_id: s.id, warehouse_id: wh, qty: qty - failed, type: 'other_in', ref_type: 'quality_check', ref_id: row.id, occurred_at: at(i), created_by: userId });
+      if (failed) postMovement(db, { sku_id: s.id, warehouse_id: wh, qty: failed, type: 'damage_in', bucket: 'damaged', ref_type: 'quality_check', ref_id: row.id, occurred_at: at(i), created_by: userId });
+    }
+  }
+
+  // AWD 任务（入库 / 出库）
+  const stores = ctx.shared.stores as Array<{ id: number }>;
+  for (let i = 0; i < 5; i++) {
+    const inbound = i % 2 === 0;
+    const items = rng.pickMany(skus, rng.int(1, 3)).map((s) => ({ sku_id: s.id, qty: rng.int(20, 80) }));
+    db.insert('awd_tasks', { task_no: `AWD2611${String(i + 1).padStart(3, '0')}`, store_id: rng.pick(stores).id, type: inbound ? 'inbound' : 'outbound', status: rng.pick(inbound ? ['requested', 'processing', 'shipped', 'received'] : ['requested', 'shipped', 'closed']), items, tracking_no: rng.chance(0.6) ? `AWD${rng.int(10000000, 99999999)}` : null, requested_at: at(rng.int(1, 30)), notes: '' });
+  }
+}
 
 function addDays(date: string, days: number): string {
   const d = new Date(`${date}T00:00:00Z`);

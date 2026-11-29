@@ -233,16 +233,47 @@ export function valuation(db: Db, method: 'fifo' | 'moving_avg' | 'month_avg', o
         }
         if (need > 0) value += need * defaultCost(db, r.sku_id);
       } else {
-        const window = method === 'moving_avg' ? "datetime(received_at) >= datetime(?, '-90 day')" : "strftime('%Y-%m', received_at) = strftime('%Y-%m', ?, '-1 month')";
-        const avg = db.get<{ c: number }>(`SELECT SUM(qty * unit_cost) / NULLIF(SUM(qty), 0) AS c FROM stock_lots WHERE sku_id = ? AND warehouse_id = ? AND ${window}`, asOf, r.sku_id, r.warehouse_id)?.c;
-        const fallback = db.get<{ c: number }>('SELECT SUM(qty * unit_cost) / NULLIF(SUM(qty), 0) AS c FROM stock_lots WHERE sku_id = ? AND warehouse_id = ?', r.sku_id, r.warehouse_id)?.c;
-        value = qty * (avg ?? fallback ?? defaultCost(db, r.sku_id));
+        value = simulateWeightedAverage(db, r.sku_id, r.warehouse_id, method, asOf).value;
       }
-      const ages = lots.filter((l) => l.qty > 0).map((l) => l.age ?? 0);
       const weightedAge = lots.reduce((a, l) => a + l.qty * (l.age ?? 0), 0) / Math.max(1, lots.reduce((a, l) => a + l.qty, 0));
-      return { sku_id: r.sku_id, warehouse_id: r.warehouse_id, qty, value: round4(value), unit_cost: qty ? round4(value / qty) : 0, age_days: ages.length ? Math.round(weightedAge) : null };
+      return { sku_id: r.sku_id, warehouse_id: r.warehouse_id, qty, value: round4(value), unit_cost: qty ? round4(value / qty) : 0, age_days: lots.length ? Math.round(weightedAge) : null };
     }),
   );
+}
+
+/**
+ * Replay the movement ledger to obtain the on-hand value under a weighted-average method.
+ *  moving_avg – the average cost is recomputed after every receipt; issues leave at the current average
+ *  month_avg   – the average is fixed at the start of each calendar month (previous month-end average);
+ *                receipts enter at their own cost, issues during the month leave at the fixed average
+ */
+function simulateWeightedAverage(db: Db, skuId: number, warehouseId: number, method: 'moving_avg' | 'month_avg', asOf: string): { qty: number; avg: number; value: number } {
+  const movements = db.all<{ qty: number; unit_cost: number | null; occurred_at: string; type: string }>('SELECT qty, unit_cost, occurred_at, type FROM stock_movements WHERE sku_id = ? AND warehouse_id = ? AND occurred_at <= ? ORDER BY occurred_at, id', skuId, warehouseId, asOf);
+  let qty = 0;
+  let value = 0;
+  let avg = defaultCost(db, skuId);
+  let month = '';
+  for (const m of movements) {
+    const mMonth = m.occurred_at.slice(0, 7);
+    if (method === 'month_avg' && mMonth !== month) {
+      month = mMonth;
+      if (qty > 0) avg = value / qty; // fixed for the month
+    }
+    if (m.qty > 0) {
+      qty += m.qty;
+      value += m.qty * (m.unit_cost ?? avg);
+      if (method === 'moving_avg' && qty > 0) avg = value / qty;
+    } else {
+      const out = Math.min(qty, -m.qty);
+      qty -= out;
+      value -= out * avg;
+      if (qty <= 0) {
+        qty = 0;
+        value = 0;
+      }
+    }
+  }
+  return { qty, avg, value };
 }
 
 /** Age buckets for a SKU × warehouse (based on lots): 0-30, 31-60, 61-90, 91-180, 181-365, 365+. */

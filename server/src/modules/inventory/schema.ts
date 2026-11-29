@@ -1,4 +1,5 @@
 import { defineTable, type TableDef } from '../../db/schema.ts';
+import { documentTables } from './documents.ts';
 
 /**
  * Inventory core: warehouses, bin locations, stock levels, cost lots and the movement ledger.
@@ -88,5 +89,5 @@ export const coreTables: TableDef[] = [
   }),
 ];
 
-/** tables exported for the module loader – document tables are appended by documents.ts. */
-export const tables: TableDef[] = coreTables;
+/** tables exported for the module loader (core + documents) */
+export const tables: TableDef[] = [...coreTables, ...documentTables];
