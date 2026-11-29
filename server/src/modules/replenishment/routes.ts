@@ -350,7 +350,9 @@ function warehouseInputs(
           .all<{
             sku_id: number;
             qty: number;
-          }>("SELECT i.sku_id, SUM(i.qty - i.received_qty) AS qty FROM purchase_order_items i JOIN purchase_orders po ON po.id = i.po_id WHERE po.status IN ('approved','partially_received') GROUP BY i.sku_id")
+          }>(
+            "SELECT i.sku_id, SUM(i.qty - i.received_qty) AS qty FROM purchase_order_items i JOIN purchase_orders po ON po.id = i.po_id WHERE po.status IN ('approved','partially_received') GROUP BY i.sku_id",
+          )
           .map((r) => [r.sku_id, Number(r.qty)]),
       )
     : new Map<number, number>();
@@ -778,6 +780,18 @@ routes.post('/plans', requirePerm('supply:replenishment:write'), async (c) => {
       notes: z.string().optional(),
     }),
   );
+  if (
+    new Set(body.items.map((it) => `${it.sku_id}:${it.target_id}`)).size !==
+    body.items.length
+  )
+    throw badRequest('同一目标的 SKU 不能重复');
+  for (const it of body.items) {
+    if (!db.findById('skus', it.sku_id)) throw badRequest('补货商品不存在');
+    if (
+      !db.findById(body.scope === 'fba' ? 'stores' : 'warehouses', it.target_id)
+    )
+      throw badRequest('补货目标不存在');
+  }
   const row = db.insert('replenishment_plans', {
     plan_no: nextNo(db, 'replenishment_plan', 'BH'),
     ...body,
@@ -830,24 +844,31 @@ routes.post(
     );
     if (!plan) throw notFound('补货计划不存在');
     if (plan.status !== 'open') throw badRequest('该计划已转换');
+    if (plan.scope !== 'local')
+      throw badRequest('只有本地仓补货计划可以转采购单');
     const items = maybeJson<
       Array<{ sku_id: number; target_id: number; qty: number }>
     >(
       db.findById<{ items: unknown }>('replenishment_plans', plan.id)!.items,
       [],
     );
-    const bySupplier = new Map<number | null, typeof items>();
+    const bySupplier = new Map<string, typeof items>();
     for (const it of items) {
+      if (!db.findById('warehouses', it.target_id))
+        throw badRequest('目标收货仓不存在');
       const supplier =
         db.get<{ supplier_id: number | null }>(
           'SELECT supplier_id FROM skus WHERE id = ?',
           it.sku_id,
         )?.supplier_id ?? null;
-      bySupplier.set(supplier, [...(bySupplier.get(supplier) ?? []), it]);
+      if (!supplier) throw badRequest(`SKU#${it.sku_id} 尚未配置供应商`);
+      const key = `${supplier}:${it.target_id}`;
+      bySupplier.set(key, [...(bySupplier.get(key) ?? []), it]);
     }
     const created: number[] = [];
     db.tx(() => {
-      for (const [supplier, list] of bySupplier) {
+      for (const [key, list] of bySupplier) {
+        const supplier = Number(key.split(':')[0]);
         const sid =
           supplier ??
           db.get<{ id: number }>(
@@ -905,12 +926,14 @@ routes.post(
     const db = c.get('db');
     const user = c.get('user');
     if (!db.has('fba_shipments')) throw badRequest('发货模块未加载');
-    const plan = db.findById<{ id: number; status: string }>(
+    const plan = db.findById<{ id: number; status: string; scope: string }>(
       'replenishment_plans',
       idParam(c),
     );
     if (!plan) throw notFound('补货计划不存在');
     if (plan.status !== 'open') throw badRequest('该计划已转换');
+    if (plan.scope !== 'fba')
+      throw badRequest('只有 FBA 补货计划可以转 FBA 发货单');
     const body = await parseBody(
       c,
       z.object({ warehouse_id: z.number().optional() }).optional(),
@@ -977,6 +1000,89 @@ routes.post(
       });
     });
     return ok(c, { created });
+  },
+);
+
+/** 海外仓补货计划 → 按目标仓拆分草稿备货单。 */
+routes.post(
+  '/plans/:id/to-overseas',
+  requirePerm('supply:replenishment:write'),
+  requirePerm('supply:overseas_stocking:write'),
+  async (c) => {
+    const db = c.get('db');
+    const plan = db.findById<{
+      id: number;
+      scope: string;
+      status: string;
+      channel: string;
+      items: unknown;
+    }>('replenishment_plans', idParam(c));
+    if (!plan) throw notFound('补货计划不存在');
+    if (plan.status !== 'open' || plan.scope !== 'overseas')
+      throw badRequest('只有待执行的海外仓补货计划可以转备货单');
+    const body = await parseBody(
+      c,
+      z.object({ source_warehouse_id: z.number().optional() }).optional(),
+    );
+    const source =
+      body?.source_warehouse_id ??
+      db.get<{ id: number }>(
+        'SELECT id FROM warehouses WHERE is_default=1 LIMIT 1',
+      )?.id;
+    if (!source || !db.findById('warehouses', source))
+      throw badRequest('请指定有效发货仓');
+    const groups = new Map<number, Array<{ sku_id: number; qty: number }>>();
+    for (const it of maybeJson<
+      Array<{ sku_id: number; target_id: number; qty: number }>
+    >(plan.items, [])) {
+      const target = db.findById<{ type: string }>('warehouses', it.target_id);
+      if (!target || target.type !== 'overseas' || it.target_id === source)
+        throw badRequest('补货目标必须是不同于发货仓的海外仓');
+      if (!db.findById('skus', it.sku_id)) throw badRequest('补货商品不存在');
+      groups.set(it.target_id, [...(groups.get(it.target_id) ?? []), it]);
+    }
+    if (!groups.size) throw badRequest('补货计划没有有效明细');
+    return db.tx(() => {
+      const created: number[] = [];
+      for (const [warehouse, items] of groups) {
+        const rows = items.map((it) => {
+          const sku = db.findById<{ unit_cost: number; weight_g: number }>(
+            'skus',
+            it.sku_id,
+          )!;
+          return {
+            sku_id: it.sku_id,
+            qty_planned: it.qty,
+            unit_cost: sku.unit_cost,
+            weight: (sku.weight_g * it.qty) / 1000,
+          };
+        });
+        const weight = rows.reduce((sum, it) => sum + it.weight, 0);
+        const order = db.insert<{ id: number }>('overseas_stocking_orders', {
+          order_no: nextNo(db, 'overseas_stocking', 'HW'),
+          warehouse_id: warehouse,
+          source_warehouse_id: source,
+          channel_kind: plan.channel,
+          boxes: Math.max(1, Math.ceil(weight / 20)),
+          actual_weight_kg: round2(weight),
+          chargeable_weight_kg: round2(weight),
+          status: 'draft',
+          created_by: c.get('user').id,
+          remarks: `由补货计划 ${plan.id} 生成`,
+        });
+        db.insertMany(
+          'overseas_stocking_items',
+          rows.map(({ weight, ...it }) => ({ ...it, order_id: order.id })),
+        );
+        created.push(order.id);
+      }
+      db.update('replenishment_plans', plan.id, {
+        status: 'converted',
+        converted_at: new Date().toISOString(),
+        converted_to: 'overseas',
+      });
+      return ok(c, { created });
+    });
   },
 );
 

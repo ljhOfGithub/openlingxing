@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { App, Button, Form, Input, Modal, Select, Space, Table, Tag } from 'antd';
+import { App, Button, Form, Input, InputNumber, Modal, Select, Space, Table, Tag } from 'antd';
 import type { ColumnType } from 'antd/es/table';
 import { PlusOutlined, TruckOutlined } from '@ant-design/icons';
 import { ResourcePage, type ResourceContext } from '../../components/ResourcePage.tsx';
@@ -21,6 +21,7 @@ interface DocItem {
   sku?: string;
   sku_name?: string;
   available?: number;
+  received_qty?:number;
   reason?: string;
 }
 
@@ -56,6 +57,8 @@ export function StockDocPage({ kind }: { kind: DocKind }) {
   const { message } = App.useApp();
   const [createOpen, setCreateOpen] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [receiving,setReceiving]=useState<{row:DocRow;refetch:()=>void}|null>(null);
+  const [received,setReceived]=useState<Record<number,number>>({});
   const [form] = Form.useForm<{ warehouse_id?: number; from_warehouse_id?: number; to_warehouse_id?: number; category: string; reason?: string; notes?: string; items: DocItem[] }>();
   const warehouses = useOptions<{ id: number; name: string; code: string }>('/api/inventory/warehouses/options');
   const whOptions = warehouses.options.map((o) => ({ value: o.value, label: `${String(o.label)}（${(o.raw as { code: string }).code}）` }));
@@ -141,6 +144,7 @@ export function StockDocPage({ kind }: { kind: DocKind }) {
           ...(row.status === 'draft' || row.status === 'rejected' ? [{ label: '提交', perm: 'supply:stock_doc:write', onClick: () => act(row, 'submit', ctx) }] : []),
           ...(row.status === 'approved' && kind === 'transfer' ? [{ label: '发货', perm: 'supply:stock_doc:write', onClick: () => act(row, 'ship', ctx) }] : []),
           ...(row.status === 'in_transit' && kind === 'transfer' ? [{ label: '签收', perm: 'supply:stock_doc:write', onClick: () => act(row, 'receive', ctx) }] : []),
+          ...(row.status === 'in_transit' && kind === 'transfer' ? [{label:'分批签收',perm:'supply:stock_doc:write',onClick:async()=>{const detail=await api.get<DocRow>(`${meta.path}/${row.id}`);setReceived({});setReceiving({row:detail,refetch:ctx.refetch});}}] : []),
           ...(['draft', 'pending_approval', 'approved', 'rejected'].includes(row.status) ? [{ label: '取消', danger: true, perm: 'supply:stock_doc:write', confirm: `取消 ${row.doc_no}？`, onClick: () => act(row, 'cancel', ctx) }] : []),
           ...(row.status === 'draft' || row.status === 'rejected' ? [{ label: '删除', danger: true, perm: 'supply:stock_doc:write', onClick: () => ctx.remove(row) }] : []),
         ]}
@@ -169,6 +173,7 @@ export function StockDocPage({ kind }: { kind: DocKind }) {
                 { title: '名称', dataIndex: 'sku_name' },
                 ...(kind !== 'transfer' ? [{ title: '当前可用', dataIndex: 'available', width: 90, align: 'right' as const, render: (v: number | undefined) => (v === undefined ? '-' : <Num value={v} />) }] : []),
                 { title: '数量', dataIndex: 'qty', width: 100, align: 'right', render: (v: number) => <b>{v}</b> },
+                ...(kind==='transfer'?[{title:'已签收',dataIndex:'received_qty',width:90,render:(v:number|undefined)=>v??0}]:[]),
                 ...(kind === 'stock-in' || kind === 'transfer' ? [{ title: '单位成本', dataIndex: 'unit_cost', width: 100, align: 'right' as const, render: (v: number | undefined) => (v ? <Money value={v} /> : '-') }] : []),
                 ...(kind === 'adjustment' ? [{ title: '原因', dataIndex: 'reason' }] : []),
               ]}
@@ -189,6 +194,15 @@ export function StockDocPage({ kind }: { kind: DocKind }) {
           );
         }}
       />
+      <Modal open={!!receiving} title="调拨分批签收" okText="确认本次签收" cancelText="取消" confirmLoading={saving} onCancel={()=>setReceiving(null)} onOk={async()=>{
+        const lines=Object.entries(received).filter(([,qty])=>qty>0).map(([sku_id,qty])=>({sku_id:Number(sku_id),qty}));
+        if(!lines.length) return message.warning('请填写本次实际收到的数量');
+        setSaving(true);
+        try{await api.post(`${meta.path}/${receiving!.row.id}/receive`,{received:lines});message.success('本次签收已入库，未收数量继续保留在途');receiving!.refetch();setReceiving(null);}catch(e){message.error(e instanceof Error?e.message:'签收失败');}finally{setSaving(false);}
+      }}>
+        <p>只填写本次收到的数量；未填写的商品继续保留在途。</p>
+        <Table<DocItem> rowKey="sku_id" size="small" pagination={false} dataSource={receiving?.row.items??[]} columns={[{title:'SKU',dataIndex:'sku'},{title:'未收数量',render:(_,it)=>it.qty-(it.received_qty??0)},{title:'本次签收',render:(_,it)=><InputNumber min={0} max={it.qty-(it.received_qty??0)} value={received[it.sku_id]??0} onChange={qty=>setReceived(v=>({...v,[it.sku_id]:Number(qty??0)}))}/>}]} />
+      </Modal>
       <Modal open={createOpen} onCancel={() => setCreateOpen(false)} onOk={create} confirmLoading={saving} okText="保存草稿" cancelText="取消" title={`新建${meta.title}`} width={860} destroyOnClose>
         <Form form={form} layout="vertical" initialValues={{ category: meta.categories[0]?.value, items: [] }} style={{ marginTop: 8 }}>
           <Space style={{ display: 'flex' }} align="start" wrap>

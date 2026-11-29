@@ -55,12 +55,18 @@ export default function FreightTrialPage() {
     country?: string;
     mode: 'parcel' | 'first_leg';
     by: 'price' | 'days' | 'score';
+    template_id?: number;
   }>();
   const [result, setResult] = useState<{
     results: Quote[];
     input: Record<string, unknown>;
   } | null>(null);
   const [loading, setLoading] = useState(false);
+  const templates = useListQuery<{
+    id: number;
+    name: string;
+    enabled: boolean;
+  }>('/api/logistics/freight-templates');
   const history = useListQuery<{
     id: number;
     country: string | null;
@@ -138,6 +144,19 @@ export default function FreightTrialPage() {
                     { value: 'parcel', label: '自发货小包' },
                     { value: 'first_leg', label: '头程' },
                   ]}
+                />
+              </Form.Item>
+              <Form.Item
+                name="template_id"
+                label="运费模板"
+                help="按顺序应用首条匹配规则：原报价 ×（1 − 折扣）＋ 附加费"
+              >
+                <Select
+                  allowClear
+                  placeholder="不使用模板"
+                  options={templates.items
+                    .filter((t) => t.enabled)
+                    .map((t) => ({ value: t.id, label: t.name }))}
                 />
               </Form.Item>
               <Form.Item

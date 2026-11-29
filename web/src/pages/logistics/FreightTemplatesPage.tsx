@@ -17,7 +17,7 @@ export default function FreightTemplatesPage() {
   return (
     <ResourcePage<TemplateRow>
       title="运费模板"
-      desc="把渠道与附加规则（国家、重量段、加价/折扣）组合成模板，自发货订单按规则自动匹配运费"
+      desc="配置渠道与国家、重量规则；在运费试算中选择模板，按首条匹配规则计算折扣和附加费"
       endpoint="/api/logistics/freight-templates"
       perm="logistics:freight_template:read"
       writePerm="logistics:freight_template:write"

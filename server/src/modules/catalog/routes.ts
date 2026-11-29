@@ -24,7 +24,11 @@ routes.get('/categories', (c) => {
   if (q.status) where.push({ field: 'status', value: q.status });
   if (q.keyword) where.push({ or: [{ field: 'name', op: 'like', value: `%${q.keyword}%` }, { field: 'key', op: 'like', value: `%${q.keyword}%` }] });
   type CatRow = { id: number; parent_id: number | null; children: CatRow[] } & Record<string, unknown>;
-  const rows = db.all<CatRow>(`${CATEGORY_SELECT}${where.length ? ` WHERE ${db.buildWhere('categories', where, [])}` : ''} ORDER BY c.sort, c.id`).map((r) => ({ ...r, children: [] as CatRow[] }));
+  const params:unknown[]=[];
+  const clauses:string[]=[];
+  if(q.status){clauses.push('c.status=?');params.push(q.status);}
+  if(q.keyword){clauses.push('(c.name LIKE ? OR c.key LIKE ?)');params.push(`%${q.keyword}%`,`%${q.keyword}%`);}
+  const rows = db.all<CatRow>(`${CATEGORY_SELECT}${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''} ORDER BY c.sort, c.id`,...params).map((r) => ({ ...r, children: [] as CatRow[] }));
   if (q.flat) return ok(c, rows);
   const byParent = new Map<number | null, CatRow[]>();
   for (const r of rows) byParent.set(r.parent_id, [...(byParent.get(r.parent_id) ?? []), r]);
@@ -50,13 +54,24 @@ routes.put('/categories/:id', requirePerm('supply:category:write'), async (c) =>
   const db = c.get('db');
   const id = idParam(c);
   const body = await parseBody(c, categoryBody.partial());
+  const current=db.findById<{path:string;parent_id:number|null}>('categories',id);
+  if(!current) throw notFound('分类不存在');
   if (body.parent_id === id) throw badRequest('上级分类不能是自己');
   if (body.parent_id) {
     const parent = db.findById<{ id: number; parent_id: number | null }>('categories', body.parent_id);
     if (!parent) throw badRequest('上级分类不存在');
     if (parent.parent_id === id) throw badRequest('不能形成循环层级');
+    const seen=new Set<number>([id]);
+    let ancestor:typeof parent|undefined=parent;
+    while(ancestor){if(seen.has(ancestor.id)) throw badRequest('不能形成循环层级');seen.add(ancestor.id);ancestor=ancestor.parent_id?db.findById('categories',ancestor.parent_id):undefined;}
   }
-  db.update('categories', id, body);
+  db.tx(()=>{
+    db.update('categories', id, body);
+    const parentId=body.parent_id===undefined?current.parent_id:body.parent_id;
+    const parent=parentId?db.findById<{path:string}>('categories',parentId):undefined;
+    const queue=[{id,path:parent?`${parent.path}/${id}`:String(id)}];
+    while(queue.length){const next=queue.shift()!;db.update('categories',next.id,{path:next.path});for(const child of db.find<{id:number}>('categories',{where:{parent_id:next.id}}))queue.push({id:child.id,path:`${next.path}/${child.id}`});}
+  });
   return ok(c, db.get(`${CATEGORY_SELECT} WHERE c.id = ?`, id));
 });
 
@@ -194,9 +209,12 @@ routes.delete('/products/:id', requirePerm('supply:product:delete'), (c) => {
   const id = idParam(c);
   if (!db.findById('products', id)) throw notFound('产品不存在');
   if (db.get('SELECT 1 FROM listings l JOIN skus s ON s.id = l.sku_id WHERE s.product_id = ? LIMIT 1', id)) throw conflict('该产品的 SKU 已关联 Listing，不能删除');
-  db.run('DELETE FROM skus WHERE product_id = ?', id);
-  db.run('UPDATE product_developments SET sku_id = NULL WHERE sku_id IN (SELECT id FROM skus WHERE product_id = ?)', id);
-  db.delete('products', id);
+  for(const sku of db.find<{id:number}>('skus',{where:{product_id:id}})) assertSkuRemovable(db,sku.id);
+  db.tx(()=>{
+    db.run('UPDATE product_developments SET sku_id = NULL WHERE sku_id IN (SELECT id FROM skus WHERE product_id = ?)', id);
+    db.run('DELETE FROM skus WHERE product_id = ?', id);
+    db.delete('products', id);
+  });
   return ok(c, null);
 });
 
@@ -310,7 +328,10 @@ routes.put('/skus/:id', requirePerm('supply:product:write'), async (c) => {
   const id = idParam(c);
   if (!db.findById('skus', id)) throw notFound('SKU 不存在');
   const body = await parseBody(c, skuBody.partial());
+  if(body.product_id!==undefined){const product=db.findById<{spu:string}>('products',body.product_id);if(!product) throw badRequest('产品不存在');body.spu=product.spu;}
+  else if(body.spu!==undefined){const row=db.findById<{product_id:number}>('skus',id)!;body.spu=db.findById<{spu:string}>('products',row.product_id)!.spu;}
   if (body.combo_items?.some((ci) => ci.sku_id === id)) throw badRequest('组合商品不能包含自身');
+  if(body.combo_items?.some(ci=>!db.findById('skus',ci.sku_id))) throw badRequest('组合明细商品不存在');
   db.update('skus', id, body);
   return ok(c, skuOut(db.get(`${skuSelect(db)} WHERE s.id = ?`, id)));
 });
@@ -322,11 +343,15 @@ routes.put('/skus/:id/replenish-settings', requirePerm('supply:product:write'), 
   return ok(c, db.update('skus', idParam(c), body));
 });
 
+function assertSkuRemovable(db:AppEnv['Variables']['db'],id:number){
+  for(const table of ['listings','order_items','stock','stock_movements','purchase_order_items','fba_shipment_items','supplier_links']) if(db.has(table)&&db.count(table,{sku_id:id})) throw conflict('该 SKU 已关联库存或业务记录，请改为停用');
+  if(db.get("SELECT skus.id FROM skus, json_each(skus.combo_items) part WHERE json_extract(part.value,'$.sku_id')=? LIMIT 1",id)) throw conflict('该 SKU 已被组合商品使用，请改为停用');
+}
 routes.delete('/skus/:id', requirePerm('supply:product:write'), (c) => {
   const db = c.get('db');
   const id = idParam(c);
   if (!db.findById('skus', id)) throw notFound('SKU 不存在');
-  if (db.count('listings', { sku_id: id }) || db.count('order_items', { sku_id: id })) throw conflict('该 SKU 已关联 Listing 或订单，请改为停用');
+  assertSkuRemovable(db,id);
   db.delete('skus', id);
   return ok(c, null);
 });
