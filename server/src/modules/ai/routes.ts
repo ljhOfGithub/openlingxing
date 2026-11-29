@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
+import type { MiddlewareHandler } from 'hono';
 import type { AppEnv } from '../../lib/http.ts';
 import {
   ok,
@@ -7,12 +8,14 @@ import {
   requirePerm,
   badRequest,
   HttpError,
+  forbidden,
 } from '../../lib/http.ts';
 import { allowedStores, requireRow, checkStore } from '../../lib/resource.ts';
 import { config } from '../../lib/config.ts';
 import { salesAnalysis } from '../stats/analytics.ts';
 import { profitReport } from '../finance/report.ts';
 import { classifyReview } from '../cs/routes.ts';
+import { permissionMatches } from '../../../../shared/permissions.ts';
 const routes = new Hono<AppEnv>();
 const tasks = {
   listing: 'content',
@@ -23,7 +26,12 @@ const tasks = {
   ask_data: 'ask_data',
   ads: 'ads',
 } as const;
-routes.get('/status', requirePerm('ai:chat:read'), (c) =>
+const canReadAi: MiddlewareHandler<AppEnv> = async (c, next) => {
+  if (!Object.values(tasks).some((key) => permissionMatches(c.get('user').permissions, `ai:${key}:read`)))
+    throw forbidden('没有 AI 功能查看权限');
+  await next();
+};
+routes.get('/status', canReadAi, (c) =>
   ok(c, {
     configured: !!config.ai.apiKey,
     model: config.ai.apiKey ? config.ai.model : null,
@@ -31,7 +39,7 @@ routes.get('/status', requirePerm('ai:chat:read'), (c) =>
     note: '未配置模型时仅提供明确标注的本地数据查询和规则建议，不伪造模型回复。',
   }),
 );
-routes.get('/history', requirePerm('ai:chat:read'), (c) =>
+routes.get('/history', canReadAi, (c) =>
   ok(
     c,
     c
@@ -40,6 +48,10 @@ routes.get('/history', requirePerm('ai:chat:read'), (c) =>
         where: { user_id: c.get('user').id },
         orderBy: ['-id'],
         limit: 50,
+      })
+      .filter((row) => {
+        const key = tasks[row.task as keyof typeof tasks];
+        return key && permissionMatches(c.get('user').permissions, `ai:${key}:read`);
       }),
   ),
 );

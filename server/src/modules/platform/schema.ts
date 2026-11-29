@@ -57,6 +57,7 @@ export const tables = [
       source_warehouse_id: 'INTEGER NOT NULL',
       sku_id: 'INTEGER NOT NULL',
       qty: 'REAL NOT NULL',
+      unit_cost_cny: 'REAL',
       status: "TEXT NOT NULL DEFAULT 'draft'",
       shipped_at: 'TEXT',
       received_at: 'TEXT',

@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useLocation } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { Alert, App, Button, Input, Select, Space, Typography } from 'antd';
+import { Alert, App, Button, Input, Select, Space, Typography, Table, Tag } from 'antd';
 import { PageContainer } from '../../components/PageContainer.tsx';
 import { useOptions } from '../../api/hooks.ts';
 import { api } from '../../api/client.ts';
@@ -30,6 +30,7 @@ export default function AiPages() {
     queryKey: ['ai-status'],
     queryFn: () => api.get<any>('/api/ai/status'),
   });
+  const history = useQuery<any[]>({queryKey:['ai-history',key],queryFn:()=>api.get<any[]>('/api/ai/history')});
   return (
     <PageContainer
       title={title}
@@ -93,6 +94,7 @@ export default function AiPages() {
               message.error((e as Error).message);
             } finally {
               setBusy(false);
+              void history.refetch();
             }
           }}
         >
@@ -128,6 +130,19 @@ export default function AiPages() {
           </Typography.Paragraph>
         </>
       )}
+      <Typography.Title level={4}>最近处理记录</Typography.Title>
+      <Table
+        size="small" rowKey="id" loading={history.isLoading}
+        dataSource={(history.data ?? []).filter((row)=>row.task===task || (key==='email'&&row.task==='email_translate'))}
+        scroll={{x:800}} pagination={{pageSize:5}}
+        columns={[
+          {title:'任务要求',dataIndex:'prompt',ellipsis:true,width:300},
+          {title:'来源',dataIndex:'provider',width:140,render:(value:string)=><Tag>{value==='local_rules'?'本地规则':value==='configured_model'?'已配置模型':value}</Tag>},
+          {title:'结果',dataIndex:'status',width:100,render:(value:string)=><Tag color={value==='succeeded'?'green':'red'}>{value==='succeeded'?'已完成':'失败'}</Tag>},
+          {title:'时间',dataIndex:'created_at',width:200,render:(value:string)=>new Date(value).toLocaleString('zh-CN')},
+          {title:'操作',width:100,render:(_:unknown,row:any)=><Button type="link" onClick={()=>row.status==='succeeded'?setResult(row):message.error(row.error ?? '任务失败')}>查看结果</Button>},
+        ]}
+      />
     </PageContainer>
   );
 }

@@ -1,4 +1,6 @@
 import { useLocation } from 'react-router-dom';
+import { Alert } from 'antd';
+import { useUiStore } from '../../stores/auth.ts';
 import {
   BusinessPage,
   storeField,
@@ -307,5 +309,19 @@ const specs: Record<string, BusinessSpec> = {
 };
 export default function CsPages() {
   const key = useLocation().pathname.split('/').at(-1)!;
-  return <BusinessPage key={key} spec={specs[key]!} />;
+  const storeId = useUiStore((state) => state.storeId);
+  const spec = specs[key]!;
+  const selectedSpec: BusinessSpec = key === 'messages' && storeId ? {
+    ...spec,
+    importConfig: {
+      title: '导入买家邮件',
+      params: { store_id: String(storeId) },
+      template: ['subject', 'body', 'buyer_email'],
+      help: '导入当前店铺的模拟邮件；必填列：subject（主题）、body（正文）、buyer_email（买家邮箱）。',
+    },
+  } : spec;
+  return <>
+    {key === 'messages' && !storeId && <Alert type="info" showIcon message="先在顶部选择店铺，即可导入该店铺的买家邮件。" style={{ marginBottom: 12 }} />}
+    <BusinessPage key={`${key}-${storeId ?? 'all'}`} spec={selectedSpec} />
+  </>;
 }
