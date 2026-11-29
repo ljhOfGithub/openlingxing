@@ -10,7 +10,7 @@ import { PermissionGate, useCan } from './PermissionGate.tsx';
 import { useListQuery, type ListQueryResult } from '../api/hooks.ts';
 import type { FieldDef, SearchFieldDef } from './fields.ts';
 import type { PageData, QueryValue } from '../api/client.ts';
-import { api } from '../api/client.ts';
+import { api,buildQuery } from '../api/client.ts';
 import { useAuthStore } from '../stores/auth.ts';
 
 export interface RowAction<T> {
@@ -221,7 +221,7 @@ export function ResourcePage<T extends object>(props: ResourcePageProps<T>) {
   const doImport = async (file: File) => {
     setImporting(true);
     try {
-      const res = await api.upload<{ total: number; success: number; failed: number; errors: string[] }>(`${endpoint}/import`, file, importConfig?.params);
+      const res = await api.upload<{ total: number; success: number; failed: number; errors: string[] }>(`${endpoint}/import${buildQuery(importConfig?.params)}`, file, importConfig?.params);
       if (res.failed) modal.warning({ title: `导入完成：成功 ${res.success}，失败 ${res.failed}`, content: <pre className="mono" style={{ maxHeight: 300, overflow: 'auto' }}>{res.errors.join('\n')}</pre> });
       else message.success(`导入成功 ${res.success} 条`);
       list.refetch();

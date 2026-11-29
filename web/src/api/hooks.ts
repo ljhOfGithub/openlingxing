@@ -2,6 +2,7 @@ import { useCallback, useMemo } from 'react';
 import { keepPreviousData, useQuery, type UseQueryResult } from '@tanstack/react-query';
 import { useSearchParams } from 'react-router-dom';
 import { api, buildQuery, downloadFile, type PageData, type QueryValue } from './client.ts';
+import { useUiStore } from '../stores/auth.ts';
 
 export interface ListParams {
   page: number;
@@ -17,6 +18,7 @@ const RESERVED = ['page', 'pageSize', 'sort'];
  * Returns the query result plus helpers to drive an antd Table.
  */
 export function useListQuery<T>(endpoint: string, opts: { defaultSort?: string; defaultPageSize?: number; enabled?: boolean; extraParams?: Record<string, QueryValue> } = {}) {
+  const storeId=useUiStore(s=>s.storeId);
   const [searchParams, setSearchParams] = useSearchParams();
   const params = useMemo<ListParams>(() => {
     const out: ListParams = { page: Number(searchParams.get('page')) || 1, pageSize: Number(searchParams.get('pageSize')) || opts.defaultPageSize || 20 };
@@ -47,7 +49,7 @@ export function useListQuery<T>(endpoint: string, opts: { defaultSort?: string; 
   );
 
   const query = useQuery<PageData<T> | T[]>({
-    queryKey: [endpoint, params, opts.extraParams],
+    queryKey: [endpoint, params, opts.extraParams,storeId],
     queryFn: () => api.get<PageData<T> | T[]>(endpoint, { ...params, ...opts.extraParams }),
     placeholderData: keepPreviousData,
     enabled: opts.enabled ?? true,
@@ -97,7 +99,8 @@ export type ListQueryResult<T> = ReturnType<typeof useListQuery<T>>;
 
 /** Simple GET query. */
 export function useGet<T>(path: string, params?: Record<string, QueryValue>, enabled = true): UseQueryResult<T> {
-  return useQuery<T>({ queryKey: [path, params], queryFn: () => api.get<T>(path, params), enabled, staleTime: 30_000 });
+  const storeId=useUiStore(s=>s.storeId);
+  return useQuery<T>({ queryKey: [path, params,storeId], queryFn: () => api.get<T>(path, params), enabled, staleTime: 30_000 });
 }
 
 /** Options for a select: `{ value, label }[]` fetched from an endpoint. */

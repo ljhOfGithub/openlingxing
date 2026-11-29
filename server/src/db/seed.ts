@@ -21,6 +21,8 @@ export interface SeedDef {
   run(ctx: SeedContext): void;
   /** reference rows that must exist even without demo data (idempotent) */
   ensure?(db: Db): void;
+  /** 在所有模块完成种子后核对跨模块关联和派生统计。 */
+  after?(ctx:SeedContext):void;
 }
 
 export interface SeedResult {
@@ -60,6 +62,7 @@ export function runSeed(db: Db, seeds: SeedDef[], opts: { today?: string; days?:
     db.tx(() => seed.run(ctx));
     ran.push(`${seed.description ?? `seed#${seed.order}`} (${Date.now() - t0}ms)`);
   }
+  for(const seed of [...seeds].sort((a,b)=>a.order-b.order))if(seed.after)db.tx(()=>seed.after!(ctx));
   return { ran, ms: Date.now() - started };
 }
 
