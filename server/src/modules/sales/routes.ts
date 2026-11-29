@@ -121,7 +121,7 @@ routes.get('/listings/:id', requirePerm('ops:listing:read'), (c) => {
   if (!row) throw notFound('Listing 不存在');
   const q = parseQuery(c, z.object({ days: z.coerce.number().optional() }));
   const days = Math.min(q.days ?? 30, 365);
-  const daily = db.all('SELECT * FROM listing_daily_stats WHERE listing_id = ? AND date >= date(\'now\', ?) ORDER BY date', id, `-${days} day`);
+  const daily = db.all('SELECT * FROM listing_daily_stats WHERE listing_id = ? AND date >= date(\'now\', ?) ORDER BY date', id, `-${Math.max(0, days - 1)} day`);
   const totals = db.get<{ units: number; sales: number; sessions: number; page_views: number; ad_spend: number; ad_sales: number; refunds: number }>("SELECT SUM(units_ordered) units, SUM(sales_amount) sales, SUM(sessions) sessions, SUM(page_views) page_views, SUM(ad_spend) ad_spend, SUM(ad_sales) ad_sales, SUM(refunds) refunds FROM listing_daily_stats WHERE listing_id = ? AND date >= date('now','-30 day')", id);
   const logs = db.all('SELECT g.*, u.name AS author_name FROM operations_logs g LEFT JOIN users u ON u.id = g.author_id WHERE g.listing_id = ? ORDER BY g.date DESC, g.id DESC LIMIT 20', id).map((g) => ({ ...g, images: maybeJson(g.images, []) }));
   const promotions = db.all('SELECT * FROM promotions WHERE listing_id = ? ORDER BY start_date DESC LIMIT 10', id);

@@ -1,10 +1,11 @@
 import { CURRENCIES } from '../../../shared/marketplaces.ts';
 import type { Db } from '../db/db.ts';
+import { maybeJson } from '../lib/json.ts';
 
 export function getSetting<T = Record<string, unknown>>(db: Db, key: string, fallback: T): T {
   const row = db.get<{ value: unknown }>('SELECT value FROM settings WHERE key = ?', key);
   if (!row || row.value === null || row.value === undefined) return fallback;
-  return row.value as T;
+  return maybeJson<T>(row.value, fallback);
 }
 
 export function setSetting(db: Db, key: string, value: unknown, userId?: number): void {

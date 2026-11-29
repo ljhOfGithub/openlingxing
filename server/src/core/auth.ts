@@ -94,9 +94,11 @@ export function resolveApiKey(db: Db, key: string | undefined): AuthUser | undef
   const owner = row.created_by ? loadAuthUser(db, row.created_by) : undefined;
   if (!owner) return undefined;
   db.run('UPDATE api_keys SET last_used_at = ? WHERE id = ?', new Date().toISOString(), row.id);
-  // API keys act on behalf of their creator but only within the granted scopes
-  const scopes = Array.isArray(row.scopes) ? row.scopes : [];
-  return { ...owner, permissions: scopes.length ? scopes : owner.permissions, via: 'api_key' };
+  // API keys act on behalf of their creator but only within the granted scopes (scopes is a JSON column read via raw SQL)
+  const scopes = maybeJson<string[]>(row.scopes, []);
+  if (!scopes.length) return { ...owner, via: 'api_key' };
+  // a scoped key never inherits admin wildcard rights
+  return { ...owner, permissions: scopes, is_admin: false, via: 'api_key' };
 }
 
 export function tokenFromRequest(c: { req: { header: (n: string) => string | undefined } }, cookieName = SESSION_COOKIE): string | undefined {

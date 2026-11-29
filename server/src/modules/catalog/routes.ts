@@ -226,6 +226,12 @@ function skuWhere(c: AppContext): { sql: string; params: unknown[] } {
   return { sql: parts.length ? ` WHERE ${parts.join(' AND ')}` : '', params };
 }
 
+/** normalise raw SKU rows (JSON text → objects, 0/1 → boolean) */
+function skuOut(row: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+  if (!row) return row;
+  return { ...row, attributes: maybeJson(row.attributes, {}), combo_items: maybeJson(row.combo_items, []), is_combo: !!row.is_combo };
+}
+
 const SKU_EXPORT = { columns: ['sku', 'spu', 'name', 'attributes_text', 'category_name', 'brand_name', 'unit_cost', 'weight_g', 'length_cm', 'width_cm', 'height_cm', 'lead_time_days', 'safety_stock_days', 'target_cover_days', 'status'], labels: ['SKU', 'SPU', '名称', '规格', '分类', '品牌', '采购成本(CNY)', '重量(g)', '长(cm)', '宽(cm)', '高(cm)', '采购周期(天)', '安全库存天数', '目标备货天数', '状态'] };
 
 routes.get('/skus', requirePerm('supply:product:read'), (c) => {
@@ -296,7 +302,7 @@ routes.post('/skus', requirePerm('supply:product:write'), async (c) => {
   if (!product) throw badRequest('产品不存在');
   if (product.spu !== body.spu) body.spu = product.spu;
   const row = db.insert<{ id: number }>('skus', { ...body, is_combo: body.is_combo ?? !!body.combo_items?.length, combo_items: body.combo_items ?? [], supplier_id: body.supplier_id ?? null, status: body.status ?? 'active' });
-  return ok(c, db.get(`${skuSelect(db)} WHERE s.id = ?`, row.id), 201);
+  return ok(c, skuOut(db.get(`${skuSelect(db)} WHERE s.id = ?`, row.id)), 201);
 });
 
 routes.put('/skus/:id', requirePerm('supply:product:write'), async (c) => {
@@ -306,7 +312,7 @@ routes.put('/skus/:id', requirePerm('supply:product:write'), async (c) => {
   const body = await parseBody(c, skuBody.partial());
   if (body.combo_items?.some((ci) => ci.sku_id === id)) throw badRequest('组合商品不能包含自身');
   db.update('skus', id, body);
-  return ok(c, db.get(`${skuSelect(db)} WHERE s.id = ?`, id));
+  return ok(c, skuOut(db.get(`${skuSelect(db)} WHERE s.id = ?`, id)));
 });
 
 /** 补货参数（安全库存天数 / 目标备货天数 / 采购周期）单独维护 */
@@ -399,7 +405,8 @@ routes.post('/developments/:id/transition', requirePerm('supply:product_dev:writ
   if (!dev) throw notFound('项目不存在');
   const body = await parseBody(c, z.object({ status: z.enum(DEV_STATUSES).optional(), createProduct: z.boolean().optional() }));
   const idx = DEV_STATUSES.indexOf(dev.status as (typeof DEV_STATUSES)[number]);
-  const next = body.status ?? DEV_STATUSES[Math.min(idx + 1, DEV_STATUSES.length - 1)]!;
+  // creating the product keeps the current stage unless a status was given explicitly
+  const next = body.status ?? (body.createProduct ? dev.status : DEV_STATUSES[Math.min(idx + 1, DEV_STATUSES.length - 1)]!);
   let sku_id: number | null = null;
   if (body.createProduct && !db.get('SELECT 1 FROM products WHERE name = ?', dev.title)) {
     const spu = `NEW-${Date.now().toString(36).toUpperCase()}`;
@@ -413,7 +420,11 @@ routes.post('/developments/:id/transition', requirePerm('supply:product_dev:writ
 
 // ── supplier links (1688 商品配对) ───────────────────────────────────────
 
-const LINK_SELECT = `SELECT l.*, s.sku, s.name AS sku_name, s.unit_cost, sp.name AS supplier_name FROM supplier_links l JOIN skus s ON s.id = l.sku_id LEFT JOIN suppliers sp ON sp.id = l.supplier_id`;
+/** suppliers belong to the purchase module – join only when it is loaded */
+function linkSelect(db: AppEnv['Variables']['db']): string {
+  const supplier = db.has('suppliers') ? 'sp.name AS supplier_name' : 'NULL AS supplier_name';
+  return `SELECT l.*, s.sku, s.name AS sku_name, s.unit_cost, ${supplier} FROM supplier_links l JOIN skus s ON s.id = l.sku_id ${db.has('suppliers') ? 'LEFT JOIN suppliers sp ON sp.id = l.supplier_id' : ''}`;
+}
 
 routes.get('/supplier-links', requirePerm('supply:alibaba_match:read'), (c) => {
   const db = c.get('db');
@@ -428,7 +439,7 @@ routes.get('/supplier-links', requirePerm('supply:alibaba_match:read'), (c) => {
   if (q.keyword) parts.push('(s.sku LIKE ? OR s.name LIKE ? OR l.external_title LIKE ?)'), params.push(`%${q.keyword}%`, `%${q.keyword}%`, `%${q.keyword}%`);
   const where = parts.length ? ` WHERE ${parts.join(' AND ')}` : '';
   const total = db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM supplier_links l JOIN skus s ON s.id = l.sku_id${where}`, ...params)!.n;
-  const items = db.all(`${LINK_SELECT}${where} ORDER BY l.is_primary DESC, l.id DESC LIMIT ? OFFSET ?`, ...params, pageSize, (page - 1) * pageSize);
+  const items = db.all(`${linkSelect(db)}${where} ORDER BY l.is_primary DESC, l.id DESC LIMIT ? OFFSET ?`, ...params, pageSize, (page - 1) * pageSize);
   const unmatched = db.all<{ id: number; sku: string; name: string }>('SELECT s.id, s.sku, s.name FROM skus s WHERE NOT EXISTS (SELECT 1 FROM supplier_links l WHERE l.sku_id = s.id AND l.status = ?) ORDER BY s.id', 'active');
   return paged(c, { items, total, page, pageSize }, { unmatched, summary: { matched: db.count('skus') - unmatched.length, unmatched: unmatched.length } });
 });
@@ -440,7 +451,7 @@ routes.post('/supplier-links', requirePerm('supply:alibaba_match:write'), async 
   if (body.is_primary) db.run('UPDATE supplier_links SET is_primary = 0 WHERE sku_id = ?', body.sku_id);
   const row = db.insert<{ id: number }>('supplier_links', { ...body, supplier_id: body.supplier_id ?? null, status: body.status ?? 'active', last_synced_at: new Date().toISOString() });
   if (body.is_primary && body.price > 0) db.run('UPDATE skus SET unit_cost = ?, supplier_id = ? WHERE id = ?', body.price, body.supplier_id ?? null, body.sku_id);
-  return ok(c, db.get(`${LINK_SELECT} WHERE l.id = ?`, row.id), 201);
+  return ok(c, db.get(`${linkSelect(db)} WHERE l.id = ?`, row.id), 201);
 });
 
 routes.put('/supplier-links/:id', requirePerm('supply:alibaba_match:write'), async (c) => {
@@ -451,7 +462,7 @@ routes.put('/supplier-links/:id', requirePerm('supply:alibaba_match:write'), asy
   if (!existing) throw notFound('配对记录不存在');
   if (body.is_primary) db.run('UPDATE supplier_links SET is_primary = 0 WHERE sku_id = ?', existing.sku_id);
   db.update('supplier_links', id, { ...body, ...(body.price !== undefined ? { last_synced_at: new Date().toISOString() } : {}) });
-  return ok(c, db.get(`${LINK_SELECT} WHERE l.id = ?`, id));
+  return ok(c, db.get(`${linkSelect(db)} WHERE l.id = ?`, id));
 });
 
 routes.delete('/supplier-links/:id', requirePerm('supply:alibaba_match:write'), (c) => {

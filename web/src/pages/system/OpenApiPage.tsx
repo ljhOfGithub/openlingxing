@@ -73,14 +73,14 @@ signature = "sha256=" + HMAC_SHA256(secret, timestamp + "." + rawBody)
 }
 
 function ApiKeys() {
-  const list = useListQuery<ApiKeyRow>('/api/open/api-keys', { defaultSort: '-id' });
+  const list = useListQuery<ApiKeyRow>('/api/system/open/api-keys', { defaultSort: '-id' });
   const { message, modal } = App.useApp();
   const [form] = Form.useForm<{ name: string; scopes: string[]; expiresInDays?: number }>();
   const [open, setOpen] = useState(false);
 
   const create = async () => {
     const values = await form.validateFields();
-    const res = await api.post<ApiKeyRow & { key: string }>('/api/open/api-keys', { ...values, expiresInDays: values.expiresInDays ?? null });
+    const res = await api.post<ApiKeyRow & { key: string }>('/api/system/open/api-keys', { ...values, expiresInDays: values.expiresInDays ?? null });
     setOpen(false);
     modal.success({
       title: 'API Key 已创建',
@@ -95,7 +95,7 @@ function ApiKeys() {
   };
 
   const toggle = async (row: ApiKeyRow) => {
-    await api.put(`/api/open/api-keys/${row.id}`, { is_active: !row.is_active });
+    await api.put(`/api/system/open/api-keys/${row.id}`, { is_active: !row.is_active });
     message.success(row.is_active ? '已禁用' : '已启用');
     list.refetch();
   };
@@ -132,7 +132,7 @@ function ApiKeys() {
                 <Button size="small" type="link" onClick={() => void toggle(row)}>
                   {row.is_active ? '禁用' : '启用'}
                 </Button>
-                <Button size="small" type="link" danger onClick={() => modal.confirm({ title: `删除 API Key「${row.name}」？`, okButtonProps: { danger: true }, onOk: async () => { await api.delete(`/api/open/api-keys/${row.id}`); list.refetch(); } })}>
+                <Button size="small" type="link" danger onClick={() => modal.confirm({ title: `删除 API Key「${row.name}」？`, okButtonProps: { danger: true }, onOk: async () => { await api.delete(`/api/system/open/api-keys/${row.id}`); list.refetch(); } })}>
                   删除
                 </Button>
               </Space>
@@ -158,22 +158,22 @@ function ApiKeys() {
 }
 
 function Webhooks() {
-  const list = useListQuery<WebhookRow>('/api/open/webhooks', { defaultSort: '-id' });
-  const events = useGet<string[]>('/api/open/events');
+  const list = useListQuery<WebhookRow>('/api/system/open/webhooks', { defaultSort: '-id' });
+  const events = useGet<string[]>('/api/system/open/events');
   const { message } = App.useApp();
   const [form] = Form.useForm<{ name: string; url: string; events: string[]; secret?: string }>();
   const [open, setOpen] = useState(false);
 
   const create = async () => {
     const values = await form.validateFields();
-    await api.post('/api/open/webhooks', { ...values, secret: values.secret || null });
+    await api.post('/api/system/open/webhooks', { ...values, secret: values.secret || null });
     message.success('Webhook 已创建');
     setOpen(false);
     list.refetch();
   };
 
   const test = async (row: WebhookRow) => {
-    const res = await api.post<{ status: string; message: string }>(`/api/open/webhooks/${row.id}/test`);
+    const res = await api.post<{ status: string; message: string }>(`/api/system/open/webhooks/${row.id}/test`);
     if (res.status === 'success') message.success('测试投递成功');
     else message.warning(`测试投递失败：${res.message}`);
     list.refetch();
@@ -212,7 +212,7 @@ function Webhooks() {
                     测试
                   </Button>
                 </Tooltip>
-                <Button size="small" type="link" danger onClick={() => api.delete(`/api/open/webhooks/${row.id}`).then(() => list.refetch())}>
+                <Button size="small" type="link" danger onClick={() => api.delete(`/api/system/open/webhooks/${row.id}`).then(() => list.refetch())}>
                   删除
                 </Button>
               </Space>

@@ -170,6 +170,14 @@ export class Db {
 
   // ── value codecs ───────────────────────────────────────────────────────
 
+  /** Value for a WHERE parameter: arrays stay arrays (handled by in/between), objects become JSON text, booleans 1/0. */
+  private whereValue(v: unknown): unknown {
+    if (v === undefined || v === null) return null;
+    if (Array.isArray(v)) return v.map((x) => (typeof x === 'boolean' ? (x ? 1 : 0) : x instanceof Date ? x.toISOString() : x));
+    if (typeof v === 'boolean') return v ? 1 : 0;
+    return this.encodeValue(undefined, v);
+  }
+
   private encodeValue(kind: ColumnKind | undefined, v: unknown): unknown {
     if (v === undefined || v === null) return null;
     switch (kind) {
@@ -232,7 +240,7 @@ export class Db {
       this.assertField(table, c.field);
       const col = `"${c.field}"`;
       const op = c.op ?? 'eq';
-      const v = c.value === undefined ? null : c.value;
+      const v = this.whereValue(c.value);
       if (op === 'isNull') parts.push(`${col} IS NULL`);
       else if (op === 'isNotNull') parts.push(`${col} IS NOT NULL`);
       else if (op === 'in' || op === 'notIn') {

@@ -87,7 +87,8 @@ export function exportData(c: AppContext, spec: ExportSpec): Response {
       'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(`${spec.filename}.xlsx`)}`,
     });
   }
-  return c.newResponse('\uFEFF' + toCsv(spec.rows, spec.columns), 200, {
+  const labelled = spec.rows.map((r) => Object.fromEntries(spec.columns.map((col, i) => [labels[i] ?? col, r[col]])));
+  return c.newResponse('\uFEFF' + toCsv(labelled, labels), 200, {
     'Content-Type': 'text/csv; charset=utf-8',
     'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(`${spec.filename}.csv`)}`,
   });

@@ -13,7 +13,7 @@ const routes = new Hono<AppEnv>();
 routes.route('/', org);
 routes.route('/stores', stores);
 routes.route('/approvals', approvals);
-routes.route('/', openapi);
+routes.route('/open', openapi);
 
 export default routes;
 export const label = '系统设置';

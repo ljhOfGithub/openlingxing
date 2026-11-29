@@ -131,7 +131,8 @@ const seed: SeedDef = {
     };
     for (const l of Ls) {
       const rows: Array<Record<string, unknown>> = [];
-      const hijackWindows: Array<[number, number]> = l.hijackProne ? [[rng.int(20, days - 30), 0]] : [];
+      // half of the hijack-prone listings are hijacked right now, the rest had an episode in the past
+      const hijackWindows: Array<[number, number]> = l.hijackProne ? [[rng.chance(0.5) ? rng.int(days - 10, days - 2) : rng.int(20, days - 30), 0]] : [];
       if (hijackWindows.length) hijackWindows[0]![1] = hijackWindows[0]![0] + rng.int(3, 15);
       const startIdx = launchIdxOf(l.sku);
       let stock = Math.ceil(l.base * (l.understock ? 30 : 45));
