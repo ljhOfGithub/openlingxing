@@ -1,4 +1,4 @@
-import { defineConfig } from 'vite';
+import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -6,10 +6,24 @@ import { fileURLToPath } from 'node:url';
 const webRoot = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(webRoot, '..');
 
-export default defineConfig({
+export function simulationAdapters(): Plugin {
+  const adapters: Record<string,string> = {'node:sqlite':'sqlite.ts','node:crypto':'crypto.ts','node:fs':'filesystem.ts'};
+  return {name:'openlingxing-simulation-adapters',enforce:'pre',resolveId(source,importer) {
+    if (adapters[source]) return path.join(webRoot,'src/demo',adapters[source]!);
+    if (source === 'node:path') return path.join(root,'node_modules/path-browserify/index.js');
+    if (importer && source.endsWith('/auth.ts') && path.resolve(path.dirname(importer),source) === path.join(root,'server/src/lib/auth.ts')) return path.join(webRoot,'src/demo/auth.ts');
+    if (importer && source.endsWith('/config.ts') && path.resolve(path.dirname(importer),source) === path.join(root,'server/src/lib/config.ts')) return path.join(webRoot,'src/demo/config.ts');
+    if (importer && source.endsWith('/loader.ts') && path.resolve(path.dirname(importer),source) === path.join(root,'server/src/core/loader.ts')) return path.join(webRoot,'src/demo/loader.ts');
+  }};
+}
+export default defineConfig(({mode}) => ({
+  base:mode === 'pages' ? '/openlingxing/' : '/',
   root: webRoot,
   publicDir: path.join(webRoot, 'public'),
-  plugins: [react()],
+  plugins: [react(),{name:'simulation-build-mode',enforce:'pre',resolveId(source,importer){
+    if(mode!=='pages'&&importer&&path.resolve(path.dirname(importer),source)===path.join(webRoot,'src/demo/client.ts'))return path.join(webRoot,'src/demo/disabled.ts');
+  }},...(mode === 'pages' ? [simulationAdapters()] : [])],
+  worker: {format:'es',plugins:()=>mode === 'pages' ? [simulationAdapters()] : []},
   resolve: {
     alias: {
       '@shared': path.join(root, 'shared'),
@@ -23,7 +37,7 @@ export default defineConfig({
     },
   },
   build: {
-    outDir: path.join(webRoot, 'dist'),
+    outDir: path.join(webRoot, mode === 'pages' ? 'dist-pages' : 'dist'),
     emptyOutDir: true,
     sourcemap: false,
     chunkSizeWarningLimit: 1500,
@@ -39,4 +53,4 @@ export default defineConfig({
       },
     },
   },
-});
+}));

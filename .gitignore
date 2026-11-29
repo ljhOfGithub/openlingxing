@@ -34,3 +34,5 @@ screenshots/
 *.swp
 
 /artifacts/
+/web/dist-pages/
+/web/public/demo/
