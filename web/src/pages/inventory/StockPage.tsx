@@ -197,7 +197,7 @@ function StockDetail({ row }: { row: StockRow }) {
 
 function FbaStock() {
   const list = useListQuery<FbaRow>('/api/inventory/stock/fba', { defaultPageSize: 50 });
-  const s = list.query.data?.summary as { listings?: number; available?: number; inbound?: number; low?: number; out?: number } | undefined;
+  const s = (Array.isArray(list.query.data) ? undefined : list.query.data?.summary) as { listings?: number; available?: number; inbound?: number; low?: number; out?: number } | undefined;
   return (
     <>
       <div className="stat-grid" style={{ marginBottom: 12 }}>

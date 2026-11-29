@@ -46,9 +46,9 @@ export function useListQuery<T>(endpoint: string, opts: { defaultSort?: string; 
     [searchParams, setSearchParams],
   );
 
-  const query = useQuery<PageData<T>>({
+  const query = useQuery<PageData<T> | T[]>({
     queryKey: [endpoint, params, opts.extraParams],
-    queryFn: () => api.get<PageData<T>>(endpoint, { ...params, ...opts.extraParams }),
+    queryFn: () => api.get<PageData<T> | T[]>(endpoint, { ...params, ...opts.extraParams }),
     placeholderData: keepPreviousData,
     enabled: opts.enabled ?? true,
   });
@@ -76,9 +76,10 @@ export function useListQuery<T>(endpoint: string, opts: { defaultSort?: string; 
     filters,
     query,
     data: query.data,
-    items: (query.data?.items ?? []) as T[],
-    total: query.data?.total ?? 0,
-    summary: query.data?.summary as Record<string, unknown> | undefined,
+    // endpoints may return a plain array instead of a page envelope
+    items: (Array.isArray(query.data) ? query.data : (query.data?.items ?? [])) as T[],
+    total: Array.isArray(query.data) ? query.data.length : (query.data?.total ?? 0),
+    summary: (Array.isArray(query.data) ? undefined : query.data?.summary) as Record<string, unknown> | undefined,
     isLoading: query.isLoading,
     isFetching: query.isFetching,
     error: query.error,

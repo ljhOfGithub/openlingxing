@@ -237,7 +237,7 @@ export function ResourcePage<T extends object>(props: ResourcePageProps<T>) {
 
   return (
     <PageContainer title={title} desc={desc}>
-      {stats && stats(list.summary, list.query.data)}
+      {stats && stats(list.summary, Array.isArray(list.query.data) ? undefined : list.query.data)}
       {searchFields.length > 0 && <SearchForm fields={searchFields} filters={list.filters} onChange={list.setFilters} onReset={list.resetFilters} />}
       <div className="table-toolbar">
         <Space wrap>
