@@ -80,6 +80,7 @@ const formFields: FieldDef[] = [
   { name: 'declared_value', label: '申报价值（CNY）', type: 'number', min: 0, precision: 2 },
   { name: 'is_combo', label: '组合装', type: 'switch', span: 8 },
   { name: 'main_image', label: '主图 URL', type: 'text', span: 16 },
+  { name: 'images', label: '产品图片', type: 'image', span: 24, help: '可上传图片；未填写主图 URL 时，新建产品使用第一张图片。' },
   { name: 'description', label: '描述', type: 'textarea', span: 24 },
   { name: 'notes', label: '备注', type: 'textarea', span: 24 },
 ];
@@ -91,7 +92,7 @@ const columns: ColumnType<ProductRow>[] = [
     width: 320,
     render: (v: string, r: ProductRow) => (
       <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
-        <img src={r.main_image ?? ''} alt="" width={40} height={40} style={{ borderRadius: 6, background: '#f1f5f9', objectFit: 'cover', flexShrink: 0 }} onError={(e) => ((e.target as HTMLImageElement).style.visibility = 'hidden')} />
+        <img src={r.main_image || r.images?.[0] || ''} alt="" width={40} height={40} style={{ borderRadius: 6, background: '#f1f5f9', objectFit: 'cover', flexShrink: 0 }} onLoad={(e) => { e.currentTarget.style.visibility = 'visible'; }} onError={(e) => { e.currentTarget.style.visibility = 'hidden'; }} />
         <div style={{ minWidth: 0 }}>
           <div style={{ fontWeight: 500, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{v}</div>
           <div className="muted" style={{ fontSize: 11 }}>
