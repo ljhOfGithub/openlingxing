@@ -108,7 +108,16 @@ routes.get('/custom/:id/run', requirePerm('stats:custom_report:read'), (c) => {
     { ...row.filters, ...c.req.query(), dimension: row.dimension },
     c.get('user'),
   );
-  return ok(c, { ...result, metrics: row.metrics });
+  const metrics = row.metrics as string[];
+  const items = result.items.map((item) =>
+    Object.fromEntries(
+      ['id', 'key', 'name', ...metrics].map((key) => [
+        key,
+        (item as Record<string, unknown>)[key],
+      ]),
+    ),
+  );
+  return ok(c, { ...result, items, metrics });
 });
 export default routes;
 export const label = '统计';

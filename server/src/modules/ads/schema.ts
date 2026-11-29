@@ -100,6 +100,7 @@ export const tables = [
       campaign_id: 'INTEGER NOT NULL',
       name: 'TEXT NOT NULL',
       multipliers: "JSON NOT NULL DEFAULT '[]'",
+      paused_targets: "JSON NOT NULL DEFAULT '[]'",
       enabled: 'BOOLEAN NOT NULL DEFAULT 0',
     },
   }),

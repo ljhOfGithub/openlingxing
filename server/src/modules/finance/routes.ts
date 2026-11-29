@@ -22,10 +22,19 @@ import {
 import { exportData } from '../../core/transfer.ts';
 import { submitApproval, onApprovalFinal } from '../../lib/approvals.ts';
 import { nextNo } from '../../db/seed.ts';
+import type { Db } from '../../db/db.ts';
 import { round2 } from '../../../../shared/fees.ts';
 import { profitReport } from './report.ts';
 
 const routes = new Hono<AppEnv>();
+const positiveMoney = z.number().finite().min(0.01).multipleOf(0.01);
+function assertOpenPeriod(db: Db, storeId: number, date: string) {
+  if (
+    db.findOne('finance_closes', { store_id: storeId, month: date.slice(0, 7) })
+  )
+    throw badRequest('该期间已结账，请先反结账');
+}
+
 const querySchema = z.object({
   from: dateField.optional(),
   to: dateField.optional(),
@@ -143,15 +152,13 @@ resource(routes, {
   beforeSave(c, b, row) {
     const date = b.date ?? row?.date;
     const storeId = b.store_id ?? row?.store_id;
-    if (
-      c
-        .get('db')
-        .findOne('finance_closes', {
-          store_id: storeId,
-          month: date.slice(0, 7),
-        })
-    )
-      throw badRequest('该期间已结账，请先反结账');
+    const db = c.get('db');
+    requireRow(db, 'stores', storeId);
+    if (row) assertOpenPeriod(db, row.store_id, row.date);
+    assertOpenPeriod(db, storeId, date);
+    const currency = b.currency ?? row?.currency ?? 'CNY';
+    if (!db.findOne('exchange_rates', { currency }))
+      throw badRequest('币种未配置汇率');
     if (row && row.status !== 'draft' && row.status !== 'rejected')
       throw badRequest('只有草稿或驳回的费用可以修改');
     return { ...b, status: 'draft', created_by: c.get('user').id };
@@ -164,6 +171,7 @@ routes.post(
     const db = c.get('db');
     const r = requireRow(db, 'expenses', idParam(c));
     checkStore(c, r.store_id);
+    assertOpenPeriod(db, r.store_id, r.date);
     if (!['draft', 'rejected'].includes(r.status))
       throw badRequest('费用已提交');
     const approval = submitApproval(db, c.get('user'), {
@@ -194,7 +202,25 @@ resource(routes, {
     currency: z.string().default('USD'),
     account_ref: z.string().optional(),
   }),
-  beforeSave: (_c, b) => ({ ...b, mode: 'demo' }),
+  beforeSave: (c, b, row) => {
+    const db = c.get('db');
+    if (
+      !db.findOne('exchange_rates', {
+        currency: b.currency ?? row?.currency ?? 'USD',
+      })
+    )
+      throw badRequest('币种未配置汇率');
+    if (
+      row &&
+      b.currency &&
+      b.currency !== row.currency &&
+      (row.balance !== 0 ||
+        db.findOne('payouts', { account_id: row.id }) ||
+        db.findOne('withdrawals', { account_id: row.id }))
+    )
+      throw badRequest('已有余额或资金记录的账户不能修改币种');
+    return { ...b, mode: 'demo' };
+  },
 });
 resource(routes, {
   path: '/settlements',
@@ -229,7 +255,7 @@ routes.post(
     if (b.from > b.to) throw badRequest('日期范围不正确');
     const store = requireRow(db, 'stores', b.store_id);
     const ids = db.all<any>(
-      "SELECT o.id,o.total,o.purchase_date FROM orders o WHERE store_id=? AND purchase_date BETWEEN ? AND ? AND status<>'cancelled' AND NOT EXISTS(SELECT 1 FROM settlement_lines l WHERE l.order_id=o.id)",
+      "SELECT o.id,o.total,o.purchase_date FROM orders o WHERE store_id=? AND purchase_date BETWEEN ? AND ? AND status NOT IN ('cancelled','canceled') AND NOT EXISTS(SELECT 1 FROM settlement_lines l WHERE l.order_id=o.id)",
       b.store_id,
       b.from,
       b.to,
@@ -285,7 +311,7 @@ routes.post(
       c,
       z.object({
         account_id: z.number(),
-        amount: z.number().positive(),
+        amount: positiveMoney,
         reference: z.string().min(1),
       }),
     );
@@ -338,7 +364,10 @@ routes.post(
 );
 routes.get('/payouts', requirePerm('finance:payout:read'), (c) => {
   const db = c.get('db');
-  const stores = allowedStores(c);
+  const selectedStore = Number(c.req.query('store_id')) || undefined;
+  if (selectedStore) checkStore(c, selectedStore);
+  const allowed = allowedStores(c);
+  const stores = selectedStore ? [selectedStore] : allowed;
   const ids = stores
     ? db
         .find<any>('settlements', {
@@ -347,13 +376,22 @@ routes.get('/payouts', requirePerm('finance:payout:read'), (c) => {
         .map((r) => r.id)
     : null;
   const { page, pageSize } = listQuery(c);
-  return paged(
-    c,
-    db.paginate('settlement_lines', page, pageSize, {
-      where: ids ? [{ field: 'settlement_id', op: 'in', value: ids }] : [],
-      orderBy: ['-id'],
+  const result = db.paginate<any>('settlement_lines', page, pageSize, {
+    where: ids ? [{ field: 'settlement_id', op: 'in', value: ids }] : [],
+    orderBy: ['-id'],
+  });
+  return paged(c, {
+    ...result,
+    items: result.items.map((line) => {
+      const settlement = requireRow(db, 'settlements', line.settlement_id);
+      return {
+        ...line,
+        currency: settlement.currency,
+        store_id: settlement.store_id,
+        settlement_no: settlement.settlement_no,
+      };
     }),
-  );
+  });
 });
 resource(routes, {
   path: '/withdrawals',
@@ -363,7 +401,7 @@ resource(routes, {
   immutable: true,
   body: z.object({
     account_id: z.number(),
-    amount: z.number().positive(),
+    amount: positiveMoney,
     destination: z.string().min(1),
   }),
   beforeSave(c, b) {
@@ -423,6 +461,10 @@ routes.post(
 );
 for (const type of ['expense', 'withdrawal'])
   onApprovalFinal(type, ({ db, instance, approved }) => {
+    if (instance.doc_id && type === 'expense' && approved) {
+      const row = requireRow(db, 'expenses', instance.doc_id);
+      assertOpenPeriod(db, row.store_id, row.date);
+    }
     if (instance.doc_id)
       db.update(
         type === 'expense' ? 'expenses' : 'withdrawals',
@@ -455,6 +497,7 @@ routes.post('/closes', requirePerm('finance:close:write'), async (c) => {
     }),
   );
   checkStore(c, b.store_id);
+  requireRow(db, 'stores', b.store_id);
   const from = `${b.month}-01`;
   const end = new Date(`${from}T00:00:00Z`);
   end.setUTCMonth(end.getUTCMonth() + 1);
@@ -462,6 +505,14 @@ routes.post('/closes', requirePerm('finance:close:write'), async (c) => {
   const to = end.toISOString().slice(0, 10);
   if (to >= new Date().toISOString().slice(0, 10))
     throw badRequest('仅能结账已结束的月份');
+  if (
+    db.count('expenses', [
+      { field: 'store_id', value: b.store_id },
+      { field: 'date', op: 'between', value: [from, to] },
+      { field: 'status', value: 'pending_approval' },
+    ])
+  )
+    throw badRequest('该期间仍有待审批费用，请先完成审批');
   const snapshot = profitReport(db, {
     from,
     to,

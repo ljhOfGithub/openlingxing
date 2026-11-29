@@ -1,5 +1,7 @@
 import type { Db } from '../../db/db.ts';
 import type { AuthUser } from '../../lib/http.ts';
+import { dateField } from '../../lib/resource.ts';
+import { badRequest } from '../../lib/http.ts';
 import { storeScopeSql } from '../../core/middleware.ts';
 export const round = (v: number) => Math.round(v * 100) / 100;
 export function advertisingReport(
@@ -25,9 +27,15 @@ export function advertisingReport(
   };
   const expression = groups[opts.group ?? 'campaign'] ?? groups.campaign;
   const to = opts.to ?? new Date().toISOString().slice(0, 10);
+  if (
+    !dateField.safeParse(to).success ||
+    (opts.from && !dateField.safeParse(opts.from).success)
+  )
+    throw badRequest('日期格式或日期值不正确');
   const from =
     opts.from ??
     new Date(Date.parse(to) - 29 * 86400000).toISOString().slice(0, 10);
+  if (from > to) throw badRequest('开始日期不能晚于结束日期');
   const scope = opts.user ? storeScopeSql(opts.user, 'd.store_id') : null;
   const items = db
     .all<any>(
@@ -40,6 +48,7 @@ export function advertisingReport(
     .map((r) => ({
       ...r,
       key: `${r.store_id}:${r.name}`,
+      id: `${r.store_id}:${r.name}`,
       spend: round(r.spend),
       sales: round(r.sales),
       acos: r.sales ? r.spend / r.sales : 0,
@@ -74,6 +83,77 @@ export function advertisingReport(
       currency: 'CNY',
     },
   };
+}
+/** 手动或规则状态变更优先于分时恢复记录。 */
+export function forgetDaypartPause(
+  db: Db,
+  targetId: number,
+  campaignId: number,
+) {
+  for (const strategy of db.find<any>('ad_dayparting', {
+    where: { campaign_id: campaignId },
+  })) {
+    if ((strategy.paused_targets ?? []).includes(targetId))
+      db.update('ad_dayparting', strategy.id, {
+        paused_targets: strategy.paused_targets.filter(
+          (id: number) => id !== targetId,
+        ),
+      });
+  }
+}
+export function runDayparting(
+  db: Db,
+  strategy: any,
+  hour = new Date().getUTCHours(),
+  userId?: number,
+) {
+  if (!Number.isInteger(hour) || hour < 0 || hour > 23)
+    throw badRequest('UTC小时应在0至23之间');
+  const factor = strategy.multipliers[hour];
+  if (!Number.isFinite(factor) || factor < 0 || factor > 5)
+    throw badRequest('该时段倍率无效');
+  return db.tx(() => {
+    const paused = new Set<number>(strategy.paused_targets ?? []);
+    let changed = 0;
+    for (const target of db.find<any>('ad_targets', {
+      where: { campaign_id: strategy.campaign_id },
+    })) {
+      if (target.target_type === 'negative' || target.status === 'archived')
+        continue;
+      let next: { bid: number; status: string };
+      if (factor === 0) {
+        if (target.status === 'enabled') paused.add(target.id);
+        next = { bid: target.bid, status: 'paused' };
+      } else {
+        if (target.status === 'paused' && !paused.has(target.id)) continue;
+        next = {
+          bid: Math.max(0.02, round(target.base_bid * factor)),
+          status: paused.has(target.id) ? 'enabled' : target.status,
+        };
+        paused.delete(target.id);
+      }
+      if (next.bid === target.bid && next.status === target.status) continue;
+      db.update('ad_targets', target.id, next);
+      db.insert('ad_logs', {
+        store_id: target.store_id,
+        object_type: 'target',
+        object_id: target.id,
+        action: 'dayparting',
+        before_json: { bid: target.bid, status: target.status },
+        after_json: next,
+        created_by: userId ?? null,
+        mode: 'local',
+      });
+      changed++;
+    }
+    db.update('ad_dayparting', strategy.id, { paused_targets: [...paused] });
+    return {
+      changed,
+      hour,
+      time_basis: 'UTC；自动任务每分钟检查当前小时',
+      mode: 'local',
+    };
+  });
 }
 export function runAdRule(db: Db, rule: any, userId?: number) {
   const today = new Date().toISOString().slice(0, 10);
@@ -130,6 +210,8 @@ export function runAdRule(db: Db, rule: any, userId?: number) {
         ('status' in patch && patch.status === target.status)
       )
         continue;
+      if ('status' in patch)
+        forgetDaypartPause(db, target.id, target.campaign_id);
       db.update('ad_targets', target.id, patch);
       db.insert('ad_logs', {
         store_id: target.store_id,
