@@ -43,6 +43,7 @@ type Shipment = {
 type Detail = Shipment & {
   items: Array<{
     id: number;
+    sku_id: number;
     sku: string;
     sku_name: string;
     qty_planned: number;
@@ -88,6 +89,12 @@ export function ShipmentPage({ overseas = false }: { overseas?: boolean }) {
   const { message } = App.useApp();
   const [open, setOpen] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [quantityTask, setQuantityTask] = useState<{
+    detail: Detail;
+    mode: 'ship' | 'receive';
+    refetch: () => void;
+  } | null>(null);
+  const [quantities, setQuantities] = useState<Record<number, number>>({});
   const [refresh, setRefresh] = useState(0);
   const [form] = Form.useForm();
   const warehouses = useOptions<{ id: number; name: string; type: string }>(
@@ -217,6 +224,24 @@ export function ShipmentPage({ overseas = false }: { overseas?: boolean }) {
             result.push(action('确认装箱', 'pack'));
           if (overseas ? r.status === 'packing' : r.status === 'label_created')
             result.push(action('确认发货', 'ship'));
+          if (
+            (!overseas && r.status === 'label_created') ||
+            (overseas && r.status === 'in_transit')
+          )
+            result.push({
+              label: overseas ? '分批签收入库' : '录入实际发货',
+              perm: `${perm}:write`,
+              confirm: false as const,
+              onClick: async () => {
+                const detail = await api.get<Detail>(`${endpoint}/${r.id}`);
+                setQuantities({});
+                setQuantityTask({
+                  detail,
+                  mode: overseas ? 'receive' : 'ship',
+                  refetch: ctx.refetch,
+                });
+              },
+            });
           if (overseas && r.status === 'in_transit')
             result.push(action('全部签收入库', 'receive'));
           if (!overseas && r.status === 'in_transit')
@@ -263,6 +288,83 @@ export function ShipmentPage({ overseas = false }: { overseas?: boolean }) {
         detailWidth={1100}
         detailTitle={(r) => r.shipment_no ?? r.order_no}
       />
+      <Modal
+        open={!!quantityTask}
+        title={
+          quantityTask?.mode === 'ship' ? '录入实际发货数量' : '海外仓分批签收'
+        }
+        okText="确认本次数量"
+        cancelText="取消"
+        confirmLoading={saving}
+        onCancel={() => setQuantityTask(null)}
+        onOk={async () => {
+          const lines = Object.entries(quantities)
+            .filter(([, qty]) => qty > 0)
+            .map(([sku_id, qty]) => ({ sku_id: Number(sku_id), qty }));
+          if (!lines.length)
+            return message.warning('请至少填写一个商品的实际数量');
+          setSaving(true);
+          try {
+            const mode = quantityTask!.mode;
+            await api.post(`${endpoint}/${quantityTask!.detail.id}/${mode}`, {
+              [mode === 'ship' ? 'shipped' : 'received']: lines,
+            });
+            message.success(
+              mode === 'ship'
+                ? '已按实际数量出库，未发商品已释放占用'
+                : '本次签收已入库，未收数量继续保留在途',
+            );
+            quantityTask!.refetch();
+            setQuantityTask(null);
+          } catch (e) {
+            message.error(e instanceof Error ? e.message : '操作失败');
+          } finally {
+            setSaving(false);
+          }
+        }}
+      >
+        <p>
+          {quantityTask?.mode === 'ship'
+            ? '填写实际发出的数量；未填写的商品本次不出库。'
+            : '仅填写本次收到的数量，未收部分继续保留在途。'}
+        </p>
+        <Table
+          rowKey="sku_id"
+          size="small"
+          pagination={false}
+          dataSource={quantityTask?.detail.items ?? []}
+          columns={[
+            { title: 'SKU', dataIndex: 'sku' },
+            {
+              title: '可操作数量',
+              render: (_, it) =>
+                quantityTask?.mode === 'ship'
+                  ? it.qty_planned
+                  : it.qty_shipped - it.qty_received,
+            },
+            {
+              title: '本次数量',
+              render: (_, it) => (
+                <InputNumber
+                  min={0}
+                  max={
+                    quantityTask?.mode === 'ship'
+                      ? it.qty_planned
+                      : it.qty_shipped - it.qty_received
+                  }
+                  value={quantities[it.sku_id] ?? 0}
+                  onChange={(qty) =>
+                    setQuantities((v) => ({
+                      ...v,
+                      [it.sku_id]: Number(qty ?? 0),
+                    }))
+                  }
+                />
+              ),
+            },
+          ]}
+        />
+      </Modal>
       <Modal
         open={open}
         title={overseas ? '新建海外仓备货单' : '新建 FBA 发货单'}

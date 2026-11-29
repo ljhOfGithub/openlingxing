@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
   App,
@@ -15,6 +15,7 @@ import { PageContainer } from '../../components/PageContainer.tsx';
 import { ChartCard } from '../../components/ChartCard.tsx';
 import { PermissionGate } from '../../components/PermissionGate.tsx';
 import { api } from '../../api/client.ts';
+import { useUiStore } from '../../stores/auth.ts';
 import { Money, Num } from '../../components/format.tsx';
 import { RISK, REPLENISH_CHANNELS, dictOptions } from '@shared/dicts/logistics';
 
@@ -48,6 +49,7 @@ type Simulation = {
 };
 export default function ReplenishmentPage() {
   const { message } = App.useApp();
+  const storeId = useUiStore((s) => s.storeId);
   const [scope, setScope] = useState('fba');
   const [channel, setChannel] = useState('air');
   const [selected, setSelected] = useState<Suggestion[]>([]);
@@ -56,13 +58,18 @@ export default function ReplenishmentPage() {
   const [simulation, setSimulation] = useState<Simulation | null>(null);
   const [busy, setBusy] = useState(false);
   const query = useQuery({
-    queryKey: ['replenishment', scope],
+    queryKey: ['replenishment', scope, storeId],
     queryFn: () =>
       api.get<{
         items: Suggestion[];
         summary: { high_risk: number; shortage: number };
       }>('/api/replenishment/suggestions', { scope }),
   });
+  useEffect(() => {
+    setSelected([]);
+    setSimulating(null);
+    setSimulation(null);
+  }, [scope, storeId]);
   const plan = async () => {
     setBusy(true);
     try {

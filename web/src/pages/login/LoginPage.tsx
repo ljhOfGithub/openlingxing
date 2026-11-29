@@ -41,7 +41,7 @@ export default function LoginPage() {
                 marginBottom: 24,
               }}
             >
-              <img src="/favicon.svg" alt="" width={40} height={40} />
+              <img src={`${import.meta.env.BASE_URL}favicon.svg`} alt="" width={40} height={40} />
               <span style={{ fontSize: 18, fontWeight: 700 }}>
                 openlingxing
               </span>

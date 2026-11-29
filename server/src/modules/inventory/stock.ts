@@ -47,6 +47,8 @@ export interface MovementInput {
   remark?: string | null;
   /** bucket: 'available' (default) | 'damaged' | 'locked' (质检中) */
   bucket?: 'available' | 'damaged' | 'locked';
+  /** 本次出库所属单据已经占用的数量，不得借用其他单据的占用。 */
+  reservation_qty?: number;
 }
 
 export interface LotRow {
@@ -56,6 +58,7 @@ export interface LotRow {
   lot_no: string;
   qty: number;
   unit_cost: number;
+  bucket: 'available' | 'locked' | 'damaged';
   received_at: string;
   source_type: string | null;
   source_id: number | null;
@@ -97,8 +100,8 @@ export function getStock(db: Db, skuId: number, warehouseId: number): StockRow {
   return db.get<StockRow>('SELECT * FROM stock WHERE sku_id = ? AND warehouse_id = ?', skuId, warehouseId) ?? { sku_id: skuId, warehouse_id: warehouseId, available: 0, reserved: 0, locked: 0, damaged: 0, in_transit: 0 };
 }
 
-export function getLots(db: Db, skuId: number, warehouseId: number): LotRow[] {
-  return db.all<LotRow>('SELECT * FROM stock_lots WHERE sku_id = ? AND warehouse_id = ? AND qty > 0 ORDER BY received_at, id', skuId, warehouseId);
+export function getLots(db: Db, skuId: number, warehouseId: number, bucket?:MovementInput['bucket']): LotRow[] {
+  return db.all<LotRow>(`SELECT * FROM stock_lots WHERE sku_id = ? AND warehouse_id = ? AND qty > 0 ${bucket?'AND bucket = ?':''} ORDER BY received_at, id`, skuId, warehouseId,...(bucket?[bucket]:[]));
 }
 
 function defaultCost(db: Db, skuId: number): number {
@@ -116,11 +119,12 @@ function receive(db: Db, m: MovementInput, at: string): LotRow {
     lot_no: m.lot_no ?? `${at.slice(0, 10).replace(/-/g, '')}-${m.sku_id}`,
     qty: m.qty,
     unit_cost: m.unit_cost ?? defaultCost(db, m.sku_id),
+    bucket:col,
     received_at: at,
     source_type: m.ref_type ?? null,
     source_id: typeof m.ref_id === 'number' ? m.ref_id : null,
   });
-  db.insert('stock_movements', { sku_id: m.sku_id, warehouse_id: m.warehouse_id, qty: m.qty, type: m.type, ref_type: m.ref_type ?? null, ref_id: m.ref_id === undefined || m.ref_id === null ? null : String(m.ref_id), lot_id: lot.id, unit_cost: lot.unit_cost, balance_after: row[col] + m.qty, occurred_at: at, created_by: m.created_by ?? null, remark: m.remark ?? null });
+  db.insert('stock_movements', { sku_id: m.sku_id, warehouse_id: m.warehouse_id, qty: m.qty, type: m.type, bucket:col, ref_type: m.ref_type ?? null, ref_id: m.ref_id === undefined || m.ref_id === null ? null : String(m.ref_id), lot_id: lot.id, unit_cost: lot.unit_cost, balance_after: row[col] + m.qty, occurred_at: at, created_by: m.created_by ?? null, remark: m.remark ?? null });
   return lot;
 }
 
@@ -132,11 +136,13 @@ function consume(db: Db, m: MovementInput, at: string, allowNegative: boolean): 
   const row = ensureStockRow(db, m.sku_id, m.warehouse_id);
   const col = m.bucket === 'damaged' ? 'damaged' : m.bucket === 'locked' ? 'locked' : 'available';
   const need = Math.abs(m.qty);
+  const usable=col==='available'?row.available-row.reserved+Math.min(row.reserved,Math.max(0,m.reservation_qty??0)):row[col];
+  if(usable<need&&!allowNegative) throw new HttpError(409,`可出库库存不足：SKU#${m.sku_id} 可用 ${usable}，需要 ${need}`,'INSUFFICIENT_STOCK');
   if (row[col] < need && !allowNegative) throw new HttpError(409, `库存不足：SKU#${m.sku_id} 在仓库#${m.warehouse_id} 仅剩 ${row[col]}，需要 ${need}`, 'INSUFFICIENT_STOCK');
   let remaining = need;
   let cost = 0;
   const consumed: Array<{ lot_id: number; qty: number; unit_cost: number }> = [];
-  for (const lot of getLots(db, m.sku_id, m.warehouse_id)) {
+  for (const lot of getLots(db, m.sku_id, m.warehouse_id,col)) {
     if (remaining <= 0) break;
     const take = Math.min(lot.qty, remaining);
     if (take <= 0) continue;
@@ -147,7 +153,7 @@ function consume(db: Db, m: MovementInput, at: string, allowNegative: boolean): 
   }
   if (remaining > 0 && !allowNegative) cost += remaining * defaultCost(db, m.sku_id);
   db.run(`UPDATE stock SET ${col} = ${col} - ? WHERE sku_id = ? AND warehouse_id = ?`, need, m.sku_id, m.warehouse_id);
-  db.insert('stock_movements', { sku_id: m.sku_id, warehouse_id: m.warehouse_id, qty: -need, type: m.type, ref_type: m.ref_type ?? null, ref_id: m.ref_id === undefined || m.ref_id === null ? null : String(m.ref_id), lot_id: consumed[0]?.lot_id ?? null, unit_cost: need ? round4(cost / need) : null, balance_after: row[col] - need, occurred_at: at, created_by: m.created_by ?? null, remark: m.remark ?? null });
+  db.insert('stock_movements', { sku_id: m.sku_id, warehouse_id: m.warehouse_id, qty: -need, type: m.type, bucket:col, ref_type: m.ref_type ?? null, ref_id: m.ref_id === undefined || m.ref_id === null ? null : String(m.ref_id), lot_id: consumed[0]?.lot_id ?? null, unit_cost: need ? round4(cost / need) : null, balance_after: row[col] - need, occurred_at: at, created_by: m.created_by ?? null, remark: m.remark ?? null });
   return { cost: round4(cost), lots: consumed };
 }
 
@@ -155,8 +161,10 @@ function consume(db: Db, m: MovementInput, at: string, allowNegative: boolean): 
 export function postMovement(db: Db, m: MovementInput): { balance: number; cost: number; lot_id?: number } {
   return db.tx(() => {
     if (!Number.isFinite(m.qty) || m.qty === 0) throw new HttpError(400, '库存变动数量不能为 0', 'BAD_REQUEST');
+    if (!db.findById('skus',m.sku_id) || !db.findById('warehouses',m.warehouse_id)) throw new HttpError(400,'商品或仓库不存在','BAD_REQUEST');
+    if (m.unit_cost !== undefined && (!Number.isFinite(m.unit_cost) || m.unit_cost<0)) throw new HttpError(400,'库存单位成本必须为非负数','BAD_REQUEST');
     const at = m.occurred_at ?? new Date().toISOString();
-    const allowNegative = m.type === 'adjust' || m.type === 'count_gain' || m.type === 'count_loss';
+    const allowNegative = m.type === 'adjust';
     if (m.qty > 0) {
       const lot = receive(db, m, at);
       const row = getStock(db, m.sku_id, m.warehouse_id);
@@ -182,9 +190,8 @@ export function deductFifo(db: Db, skuId: number, warehouseId: number, qty: numb
 export function moveToDamaged(db: Db, skuId: number, warehouseId: number, qty: number, meta: Partial<MovementInput> = {}): void {
   if (qty <= 0) return;
   db.tx(() => {
-    consume(db, { sku_id: skuId, warehouse_id: warehouseId, qty: -qty, type: 'damage_out', ...meta }, new Date().toISOString(), false);
-    const lot = db.get<LotRow>('SELECT * FROM stock_lots WHERE sku_id = ? AND warehouse_id = ? ORDER BY id DESC LIMIT 1', skuId, warehouseId);
-    receive(db, { sku_id: skuId, warehouse_id: warehouseId, qty, type: 'damage_in', bucket: 'damaged', unit_cost: lot?.unit_cost, ...meta }, new Date().toISOString());
+    const issued=consume(db, { sku_id: skuId, warehouse_id: warehouseId, qty: -qty, type: 'damage_out', ...meta }, new Date().toISOString(), false);
+    receive(db, { sku_id: skuId, warehouse_id: warehouseId, qty, type: 'damage_in', bucket: 'damaged', ...meta,unit_cost:issued.cost/qty }, new Date().toISOString());
   });
 }
 

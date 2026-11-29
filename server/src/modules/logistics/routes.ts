@@ -58,6 +58,21 @@ const FL_FLOW: Record<string, string[]> = {
 };
 
 const round2 = (v: number) => Math.round(v * 100) / 100;
+const freightRule = z.object({
+  max_weight_kg: z.number().positive().optional(),
+  country: z.string().optional(),
+  countries: z.array(z.string()).optional(),
+  surcharge: z.number().min(0).optional(),
+  discount: z.number().min(0).max(1).optional(),
+});
+type FreightRule = z.infer<typeof freightRule>;
+interface FreightTemplate {
+  id: number;
+  name: string;
+  channel_id: number | null;
+  enabled: boolean;
+  rules: string | FreightRule[];
+}
 
 // ── pricing engine ───────────────────────────────────────────────────────
 
@@ -184,17 +199,68 @@ export function quoteChannel(
 export function quoteAll(
   db: Db,
   input: QuoteInput,
-  opts: { by?: 'price' | 'days' | 'score'; kind?: string; mode?: string } = {},
-): Array<ReturnType<typeof quoteChannel> & { channel: ChannelRow }> {
+  opts: {
+    by?: 'price' | 'days' | 'score';
+    kind?: string;
+    mode?: string;
+    templateId?: number;
+  } = {},
+): Array<
+  ReturnType<typeof quoteChannel> & {
+    channel: ChannelRow;
+    original_total?: number;
+    template_name?: string;
+    template_id?: number;
+  }
+> {
+  const template = opts.templateId
+    ? db.findById<FreightTemplate>('freight_templates', opts.templateId)
+    : null;
+  if (opts.templateId && (!template || !template.enabled))
+    throw badRequest('运费模板不存在或已停用');
   const channels = db.all<ChannelRow>(
     `SELECT c.*, k.name AS carrier_name, k.code AS carrier_code FROM shipping_channels c JOIN carriers k ON k.id = c.carrier_id WHERE c.status = 'active' AND k.status = 'active' ${opts.kind ? 'AND c.kind = ?' : ''} ${opts.mode ? 'AND c.mode = ?' : ''} ORDER BY c.id`,
     ...(opts.kind ? [opts.kind] : []),
     ...(opts.mode ? [opts.mode] : []),
   );
-  const rows = channels.map((ch) => ({
-    channel: { ...ch, regions: maybeJson<string[]>(ch.regions, []) },
-    ...quoteChannel(ch, input),
-  }));
+  const rows = channels
+    .filter((ch) => !template?.channel_id || ch.id === template.channel_id)
+    .map((ch) => {
+      const quote = quoteChannel(ch, input);
+      const channel = { ...ch, regions: maybeJson<string[]>(ch.regions, []) };
+      if (!template || !quote.available) return { channel, ...quote };
+      const rules = maybeJson<FreightRule[]>(template.rules, []);
+      const rule = rules.find(
+        (r) =>
+          (!r.country || r.country === input.country) &&
+          (!r.countries?.length ||
+            r.countries.includes(input.country ?? '') ||
+            r.countries.includes('ALL')) &&
+          (r.max_weight_kg === undefined ||
+            quote.chargeable_kg <= r.max_weight_kg),
+      );
+      const context = {
+        template_id: template.id,
+        template_name: template.name,
+        original_total: quote.total,
+      };
+      if (rules.length && !rule)
+        return {
+          channel,
+          ...quote,
+          ...context,
+          available: false,
+          reason: '模板无匹配的国家或重量规则',
+        };
+      return {
+        channel,
+        ...quote,
+        ...context,
+        total: round2(
+          quote.total * (1 - (rule?.discount ?? 0)) + (rule?.surcharge ?? 0),
+        ),
+      };
+    });
   const sorted = rows.sort((a, b) =>
     opts.by === 'days'
       ? a.transit_days - b.transit_days || a.total - b.total
@@ -337,12 +403,10 @@ const carrierBody = z.object({
 routes.post('/carriers', requirePerm('logistics:carrier:write'), async (c) =>
   ok(
     c,
-    c
-      .get('db')
-      .insert('carriers', {
-        ...(await parseBody(c, carrierBody)),
-        status: 'active',
-      }),
+    c.get('db').insert('carriers', {
+      ...(await parseBody(c, carrierBody)),
+      status: 'active',
+    }),
     201,
   ),
 );
@@ -449,12 +513,10 @@ routes.post('/channels', requirePerm('logistics:channel:write'), async (c) => {
     throw badRequest('物流商不存在');
   return ok(
     c,
-    c
-      .get('db')
-      .insert('shipping_channels', {
-        ...body,
-        status: body.status ?? 'active',
-      }),
+    c.get('db').insert('shipping_channels', {
+      ...body,
+      status: body.status ?? 'active',
+    }),
     201,
   );
 });
@@ -505,58 +567,55 @@ routes.post(
         name: z.string().min(1),
         channel_id: z.number().nullable().optional(),
         description: z.string().optional(),
-        rules: z
-          .array(
-            z.object({
-              max_weight_kg: z.number().optional(),
-              country: z.string().optional(),
-              countries: z.array(z.string()).optional(),
-              surcharge: z.number().optional(),
-              discount: z.number().optional(),
-            }),
-          )
-          .default([]),
+        rules: z.array(freightRule).default([]),
         is_default: z.boolean().optional(),
         enabled: z.boolean().optional(),
       }),
     );
-    if (body.is_default) db.run('UPDATE freight_templates SET is_default = 0');
-    return ok(
-      c,
-      db.insert('freight_templates', {
-        ...body,
-        channel_id: body.channel_id ?? null,
-        is_default: body.is_default ?? false,
-        enabled: body.enabled ?? true,
-      }),
-      201,
-    );
+    if (body.channel_id && !db.findById('shipping_channels', body.channel_id))
+      throw badRequest('物流渠道不存在');
+    return db.tx(() => {
+      if (body.is_default)
+        db.run('UPDATE freight_templates SET is_default = 0');
+      return ok(
+        c,
+        db.insert('freight_templates', {
+          ...body,
+          channel_id: body.channel_id ?? null,
+          is_default: body.is_default ?? false,
+          enabled: body.enabled ?? true,
+        }),
+        201,
+      );
+    });
   },
 );
 routes.put(
   '/freight-templates/:id',
   requirePerm('logistics:freight_template:write'),
-  async (c) =>
-    ok(
+  async (c) => {
+    const db = c.get('db'),
+      id = idParam(c);
+    if (!db.findById('freight_templates', id)) throw notFound('运费模板不存在');
+    const body = await parseBody(
       c,
-      c
-        .get('db')
-        .update(
-          'freight_templates',
-          idParam(c),
-          await parseBody(
-            c,
-            z.object({
-              name: z.string().optional(),
-              channel_id: z.number().nullable().optional(),
-              description: z.string().optional(),
-              rules: z.array(z.unknown()).optional(),
-              is_default: z.boolean().optional(),
-              enabled: z.boolean().optional(),
-            }),
-          ),
-        ),
-    ),
+      z.object({
+        name: z.string().min(1).optional(),
+        channel_id: z.number().int().positive().nullable().optional(),
+        description: z.string().optional(),
+        rules: z.array(freightRule).optional(),
+        is_default: z.boolean().optional(),
+        enabled: z.boolean().optional(),
+      }),
+    );
+    if (body.channel_id && !db.findById('shipping_channels', body.channel_id))
+      throw badRequest('物流渠道不存在');
+    return db.tx(() => {
+      if (body.is_default)
+        db.run('UPDATE freight_templates SET is_default = 0');
+      return ok(c, db.update('freight_templates', id, body));
+    });
+  },
 );
 routes.delete(
   '/freight-templates/:id',
@@ -576,6 +635,7 @@ const trialBody = z.object({
   by: z.enum(['price', 'days', 'score']).default('price'),
   mode: z.enum(['parcel', 'first_leg']).default('parcel'),
   save: z.boolean().default(true),
+  template_id: z.number().int().positive().optional(),
 });
 
 routes.post(
@@ -584,7 +644,11 @@ routes.post(
   async (c) => {
     const db = c.get('db');
     const body = await parseBody(c, trialBody);
-    const results = quoteAll(db, body, { by: body.by, mode: body.mode });
+    const results = quoteAll(db, body, {
+      by: body.by,
+      mode: body.mode,
+      templateId: body.template_id,
+    });
     const best = results.find((r) => r.available);
     if (body.save)
       db.insert('freight_trials', {
@@ -827,6 +891,13 @@ routes.post(
           ? 'fba_shipment_items'
           : 'overseas_stocking_items';
       const key = body.shipment_type === 'fba' ? 'shipment_id' : 'order_id';
+      const header = db.findById<{ shipped_at: string | null }>(
+        body.shipment_type === 'fba'
+          ? 'fba_shipments'
+          : 'overseas_stocking_orders',
+        body.shipment_id,
+      );
+      if (!header) throw notFound('关联发货单不存在');
       if (db.has(table)) {
         const items = db.all<{
           qty: number;
@@ -836,7 +907,7 @@ routes.post(
           height_cm: number;
           unit_cost: number;
         }>(
-          `SELECT i.qty_shipped AS qty, s.weight_g, s.length_cm, s.width_cm, s.height_cm, s.unit_cost FROM ${table} i JOIN skus s ON s.id = i.sku_id WHERE i.${key} = ?`,
+          `SELECT i.${header.shipped_at ? 'qty_shipped' : 'qty_planned'} AS qty, s.weight_g, s.length_cm, s.width_cm, s.height_cm, i.unit_cost FROM ${table} i JOIN skus s ON s.id = i.sku_id WHERE i.${key} = ?`,
           body.shipment_id,
         );
         weight = items.reduce((a, it) => a + it.qty * it.weight_g, 0);
@@ -848,6 +919,8 @@ routes.post(
         value = items.reduce((a, it) => a + it.qty * it.unit_cost, 0);
       }
     }
+    if (weight <= 0) throw badRequest('请输入正数重量，或先维护发货商品重量');
+    const hasDimensions = !!(body.length_cm && body.width_cm && body.height_cm);
     const results = quoteAll(
       db,
       {
@@ -855,9 +928,9 @@ routes.post(
         declared_value: value,
         country: body.country,
         mode: 'first_leg',
-        length_cm: body.length_cm,
-        width_cm: body.width_cm,
-        height_cm: body.height_cm,
+        length_cm: hasDimensions ? body.length_cm : volume * 6000,
+        width_cm: hasDimensions ? body.width_cm : 1,
+        height_cm: hasDimensions ? body.height_cm : 1,
       },
       { mode: 'first_leg', by: 'price' },
     );

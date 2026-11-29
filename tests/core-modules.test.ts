@@ -216,10 +216,12 @@ describe('sales', () => {
     expect(detail.data.daily.length).toBe(30);
     expect(detail.data.totals_30d.sessions).toBeGreaterThan(0);
     const before = detail.data.price;
+    const logsBefore = h.db.count('operations_logs', { listing_id: list.data.items[0].id, type: 'price' });
     const bulk = await json(await req('POST', '/api/sales/listings/bulk', { ids: [list.data.items[0].id], patch: { price_pct: 10 } }));
     expect(bulk.data.changed).toBe(1);
     expect(h.db.findById<{ price: number }>('listings', list.data.items[0].id)!.price).toBeCloseTo(before * 1.1, 2);
-    expect(h.db.count('operations_logs', { listing_id: list.data.items[0].id, type: 'price' })).toBe(1);
+    expect(h.db.count('operations_logs', { listing_id: list.data.items[0].id, type: 'price' })).toBe(logsBefore + 1);
+    expect(h.db.find<{content:string}>('operations_logs',{where:{listing_id:list.data.items[0].id,type:'price'},orderBy:['-id'],limit:1})[0]!.content).toContain(String(before));
     const daily = await req('GET', `/api/sales/listings/${list.data.items[0].id}/daily?from=2026-11-01&to=2026-11-30`);
     expect((await json(daily)).data.length).toBeGreaterThan(0);
   });

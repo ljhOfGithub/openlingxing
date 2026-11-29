@@ -30,7 +30,7 @@ export default function ReplenishmentPlansPage() {
   return (
     <ResourcePage<Plan>
       title="补货计划"
-      desc="在补货建议中勾选商品生成计划，再按供应商转换采购单，或按店铺转换 FBA 发货单。"
+      desc="在补货建议中生成计划；本地仓按供应商和收货仓生成采购单，FBA 按店铺生成发货单，海外仓生成备货单。"
       endpoint="/api/replenishment/plans"
       perm="supply:replenishment:read"
       writePerm="supply:replenishment:write"
@@ -71,16 +71,22 @@ export default function ReplenishmentPlansPage() {
         r.status !== 'open'
           ? []
           : [
-              ...(r.scope === 'local' || r.scope === 'fba'
+              ...(r.scope === 'local' ||
+              r.scope === 'fba' ||
+              r.scope === 'overseas'
                 ? [
                     {
                       label:
-                        r.scope === 'local' ? '生成采购单' : '生成 FBA 发货单',
+                        r.scope === 'local'
+                          ? '生成采购单'
+                          : r.scope === 'fba'
+                            ? '生成 FBA 发货单'
+                            : '生成海外仓备货单',
                       perm: 'supply:replenishment:write',
                       confirm: '确认转换计划？转换后不能重复执行。',
                       onClick: async () => {
                         const result = await api.post<{ created: number[] }>(
-                          `/api/replenishment/plans/${r.id}/${r.scope === 'local' ? 'to-purchase' : 'to-shipment'}`,
+                          `/api/replenishment/plans/${r.id}/${r.scope === 'local' ? 'to-purchase' : r.scope === 'fba' ? 'to-shipment' : 'to-overseas'}`,
                           {},
                         );
                         message.success(

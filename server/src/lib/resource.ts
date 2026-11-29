@@ -27,6 +27,7 @@ export interface ResourceSpec {
   readOnly?: boolean;
   storeScoped?: boolean;
   immutable?: boolean;
+  present?: (c:AppContext,row:Record<string,any>)=>Record<string,any>;
   beforeSave?: (
     c: AppContext,
     body: Record<string, any>,
@@ -49,6 +50,8 @@ export function checkStore(c: AppContext, storeId: unknown): void {
   const ids = allowedStores(c);
   if (ids && !ids.includes(Number(storeId)))
     throw forbidden('无权访问该店铺的数据');
+  if (!Number.isInteger(Number(storeId)) || !c.get('db').findById('stores',Number(storeId)))
+    throw badRequest('店铺不存在');
 }
 export function resource(app: Hono<AppEnv>, spec: ResourceSpec): void {
   const scoped = (c: AppContext): CondList => {
@@ -97,20 +100,19 @@ export function resource(app: Hono<AppEnv>, spec: ResourceSpec): void {
         rows,
       });
     }
-    return paged(
-      c,
-      db.paginate(spec.table, page, pageSize, { where, orderBy: sort }),
-    );
+    const result=db.paginate(spec.table,page,pageSize,{where,orderBy:sort});
+    return paged(c,{...result,items:spec.present?result.items.map(row=>spec.present!(c,row)):result.items});
   });
   app.get(`${spec.path}/:id`, requirePerm(`${spec.perm}:read`), (c) =>
-    ok(c, getRow(c)),
+    ok(c, spec.present?.(c,getRow(c)) ?? getRow(c)),
   );
   if (spec.readOnly) return;
   app.post(spec.path, requirePerm(`${spec.perm}:write`), async (c) => {
     let body = await parseBody(c, spec.body);
     if (spec.storeScoped) checkStore(c, body.store_id);
     body = spec.beforeSave?.(c, body) ?? body;
-    return ok(c, c.get('db').insert(spec.table, body), 201);
+    const row=c.get('db').insert(spec.table,body);
+    return ok(c,spec.present?.(c,row) ?? row,201);
   });
   if (spec.immutable) return;
   app.put(`${spec.path}/:id`, requirePerm(`${spec.perm}:write`), async (c) => {
@@ -119,7 +121,8 @@ export function resource(app: Hono<AppEnv>, spec: ResourceSpec): void {
     if (spec.storeScoped && body.store_id !== undefined)
       checkStore(c, body.store_id);
     body = spec.beforeSave?.(c, body, row) ?? body;
-    return ok(c, c.get('db').update(spec.table, row.id, body));
+    const updated=c.get('db').update(spec.table,row.id,body);
+    return ok(c,spec.present?.(c,updated) ?? updated);
   });
 }
 
@@ -130,7 +133,11 @@ export function requireRow(db: Db, table: string, id: number) {
 }
 export const dateField = z
   .string()
-  .regex(/^\d{4}-\d{2}-\d{2}$/, '请填写 YYYY-MM-DD 日期');
+  .regex(/^\d{4}-\d{2}-\d{2}$/, '请填写 YYYY-MM-DD 日期')
+  .refine(value=>{
+    const date=new Date(`${value}T00:00:00Z`);
+    return Number.isFinite(date.getTime()) && date.toISOString().slice(0,10)===value;
+  },'请填写真实存在的日期');
 export const moneyField = z.number().finite().min(0);
 
 export function safeSort(

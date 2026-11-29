@@ -1,5 +1,6 @@
 import { lazy, Suspense, type ComponentType, type ReactNode } from 'react';
-import { createBrowserRouter, Navigate, Outlet, useRouteError } from 'react-router-dom';
+import { createBrowserRouter, createHashRouter, Navigate, Outlet, useRouteError } from 'react-router-dom';
+import { isPagesDemo } from '../demo/client.ts';
 import { Alert, Button, Result, Spin } from 'antd';
 import { GROUP_MAP, type RouteDef } from './menu.ts';
 import { useAuthStore } from '../stores/auth.ts';
@@ -54,7 +55,8 @@ function RouteError() {
 }
 
 export function buildRouter() {
-  return createBrowserRouter([
+  const createRouter = isPagesDemo ? createHashRouter : createBrowserRouter;
+  return createRouter([
     { path: '/login', element: <Lazy><Login /></Lazy>, errorElement: <RouteError /> },
     {
       path: '/',

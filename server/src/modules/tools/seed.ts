@@ -45,6 +45,8 @@ const seed: SeedDef = {
         enabled: false,
       });
     }
+    for (const [index,title] of ['折叠收纳盒外观示例','便携水杯外观示例','露营照明灯外观示例','桌面支架外观示例','宠物饮水器外观示例'].entries())
+      db.insert('patent_records',{number:`DEMO-PATENT-${String(index+1).padStart(3,'0')}`,title:`模拟专利记录：${title}（非真实检索结果）`,country:['CN','US','EU'][index%3],applicant:'演示申请人（虚构）',status:index%2?'模拟审查中':'模拟已登记',source:'demo'});
   },
 };
 export default seed;

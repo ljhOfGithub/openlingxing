@@ -146,7 +146,7 @@ describe('业务模块集成', () => {
   });
   it('退货签收入库只执行一次', async () => {
     const item = h.db.get<any>(
-      'SELECT i.* FROM order_items i WHERE i.sku_id IS NOT NULL AND i.qty>=1 LIMIT 1',
+      "SELECT i.* FROM order_items i JOIN orders o ON o.id=i.order_id WHERE i.sku_id IS NOT NULL AND i.qty>=1 AND o.status IN ('shipped','delivered') AND NOT EXISTS (SELECT 1 FROM rma_orders r WHERE r.order_id=i.order_id AND r.sku_id=i.sku_id) LIMIT 1",
     );
     const wh = h.db.find<any>('warehouses', {
       where: { is_default: true },

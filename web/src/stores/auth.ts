@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import { api, injectQuery, onUnauthorized } from '../api/client.ts';
 import { hasAnyPermission, permissionMatches } from '@shared/permissions';
+import { isPagesDemo } from '../demo/client.ts';
 
 export interface Me {
   id: number;
@@ -102,6 +103,12 @@ injectQuery(() => {
 let redirecting = false;
 onUnauthorized(() => {
   useAuthStore.setState({ user: null, loaded: true });
+  if (isPagesDemo) {
+    if (redirecting || window.location.hash.startsWith('#/login')) return;
+    redirecting=true;
+    window.location.href=`${import.meta.env.BASE_URL}#/login?next=${encodeURIComponent(window.location.hash.slice(1)||'/')}`;
+    return;
+  }
   if (redirecting || window.location.pathname.startsWith('/login')) return;
   redirecting = true;
   const next = encodeURIComponent(window.location.pathname + window.location.search);

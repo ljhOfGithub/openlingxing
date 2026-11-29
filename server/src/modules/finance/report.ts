@@ -118,14 +118,27 @@ export function profitReport(db: Db, opts: ReportOptions = {}) {
     ...(scope?.params ?? []),
   ];
   const orders = db.all<any>(
-    `SELECT o.*, s.name AS store_name FROM orders o JOIN stores s ON s.id=o.store_id WHERE o.purchase_date BETWEEN ? AND ? AND o.status <> 'cancelled' ${opts.storeId ? 'AND o.store_id=?' : ''} ${scope ? `AND ${scope.sql}` : ''} ORDER BY o.purchase_date,o.id`,
+    `SELECT o.*, s.name AS store_name FROM orders o JOIN stores s ON s.id=o.store_id WHERE o.purchase_date BETWEEN ? AND ? AND o.status NOT IN ('cancelled','canceled') ${opts.storeId ? 'AND o.store_id=?' : ''} ${scope ? `AND ${scope.sql}` : ''} ORDER BY o.purchase_date,o.id`,
     ...params,
   );
   const costs = costReader(db, method);
   const groups = new Map<string, ProfitRow>();
+  const storeScope = opts.user ? storeScopeSql(opts.user, 'id') : null;
+  const stores = new Map(
+    db
+      .all<{
+        id: number;
+        name: string;
+      }>(`SELECT id,name FROM stores WHERE 1=1 ${opts.storeId ? 'AND id=?' : ''} ${storeScope ? `AND ${storeScope.sql}` : ''}`, ...(opts.storeId ? [opts.storeId] : []), ...(storeScope?.params ?? []))
+      .map((r) => [r.id, r.name]),
+  );
   const dailyRevenue = new Map<string, number>();
+  const dailyUnits = new Map<string, number>();
+  const dailyOrders = new Map<string, number>();
   for (const o of orders) {
     const key = `${o.store_id}:${o.purchase_date}`;
+    dailyUnits.set(key, (dailyUnits.get(key) ?? 0) + o.qty);
+    dailyOrders.set(key, (dailyOrders.get(key) ?? 0) + 1);
     dailyRevenue.set(
       key,
       (dailyRevenue.get(key) ?? 0) + o.total * o.exchange_rate,
@@ -137,7 +150,11 @@ export function profitReport(db: Db, opts: ReportOptions = {}) {
         store_id: number;
         date: string;
         amount: number;
-      }>('SELECT l.store_id,d.date,SUM(d.ad_spend*COALESCE(e.rate,1)) AS amount FROM listing_daily_stats d JOIN listings l ON l.id=d.listing_id LEFT JOIN exchange_rates e ON e.currency=l.currency WHERE d.date BETWEEN ? AND ? GROUP BY l.store_id,d.date', from, to)
+      }>(
+        'SELECT l.store_id,d.date,SUM(d.ad_spend*COALESCE(e.rate,1)) AS amount FROM listing_daily_stats d JOIN listings l ON l.id=d.listing_id LEFT JOIN exchange_rates e ON e.currency=l.currency WHERE d.date BETWEEN ? AND ? GROUP BY l.store_id,d.date',
+        from,
+        to,
+      )
       .map((r) => [`${r.store_id}:${r.date}`, r.amount]),
   );
   const expenses = db.has('expenses')
@@ -186,13 +203,67 @@ export function profitReport(db: Db, opts: ReportOptions = {}) {
       r.first_leg += it.qty * it.first_leg_cny;
     }
     const dayKey = `${o.store_id}:${o.purchase_date}`;
-    const weight = sales / (dailyRevenue.get(dayKey) || 1);
-    r.ad_spend += (ads.get(dayKey) ?? 0) * weight;
-    r.expenses +=
-      expenses
-        .filter((e) => e.store_id === o.store_id && e.date === o.purchase_date)
-        .reduce((a, e) => a + e.amount * e.rate, 0) * weight;
+    const quantityWeight = dailyUnits.get(dayKey)
+      ? o.qty / dailyUnits.get(dayKey)!
+      : 1 / (dailyOrders.get(dayKey) || 1);
+    const revenueWeight = dailyRevenue.get(dayKey)
+      ? sales / dailyRevenue.get(dayKey)!
+      : quantityWeight;
+    r.ad_spend += (ads.get(dayKey) ?? 0) * revenueWeight;
+    r.expenses += expenses
+      .filter((e) => e.store_id === o.store_id && e.date === o.purchase_date)
+      .reduce(
+        (sum, e) =>
+          sum +
+          e.amount *
+            e.rate *
+            (e.allocation_basis === 'units' ? quantityWeight : revenueWeight),
+        0,
+      );
     groups.set(key, r);
+  }
+  // 零订单日也发生广告费和经营费用；保留独立调整行，不能因没有分摊对象漏记。
+  const costDays = new Set([
+    ...ads.keys(),
+    ...expenses.map((e) => `${e.store_id}:${e.date}`),
+  ]);
+  for (const dayKey of costDays) {
+    if (dailyOrders.get(dayKey)) continue;
+    const [storeText, date] = dayKey.split(':');
+    const storeId = Number(storeText);
+    if (!date || !stores.has(storeId)) continue;
+    const adCost = ads.get(dayKey) ?? 0;
+    const expenseCost = expenses
+      .filter((e) => e.store_id === storeId && e.date === date)
+      .reduce((sum, e) => sum + e.amount * e.rate, 0);
+    if (!adCost && !expenseCost) continue;
+    const key =
+      group === 'store'
+        ? String(storeId)
+        : group === 'order'
+          ? `未分摊费用:${dayKey}`
+          : date;
+    const row = groups.get(key) ?? {
+      key,
+      date,
+      store_id: storeId,
+      store: group === 'date' ? '全部店铺' : stores.get(storeId)!,
+      orders: 0,
+      units: 0,
+      sales: 0,
+      refunds: 0,
+      commission: 0,
+      fulfillment: 0,
+      purchase_cost: 0,
+      first_leg: 0,
+      ad_spend: 0,
+      expenses: 0,
+      profit: 0,
+      margin: 0,
+    };
+    row.ad_spend += adCost;
+    row.expenses += expenseCost;
+    groups.set(key, row);
   }
   const items = [...groups.values()].map((r) => {
     r.profit =
@@ -206,7 +277,7 @@ export function profitReport(db: Db, opts: ReportOptions = {}) {
       r.expenses;
     r.margin = r.sales ? r.profit / r.sales : 0;
     return Object.fromEntries(
-      Object.entries(r).map(([k, v]) => [
+      Object.entries({ ...r, id: r.key }).map(([k, v]) => [
         k,
         typeof v === 'number' &&
         !['store_id', 'orders', 'units', 'margin'].includes(k)

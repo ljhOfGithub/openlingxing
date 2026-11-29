@@ -62,7 +62,7 @@ export const specs: Record<string, BusinessSpec> = {
   },
   expenses: {
     title: '费用管理',
-    desc: '记录店铺费用、提交审批，并按销售额分摊到对应日期的订单；已结账期间不可改动。',
+    desc: '记录店铺费用、提交审批，并按销售额或销量分摊到对应日期的订单；已结账期间不可改动。',
     endpoint: `${bases}/expenses`,
     perm: 'finance:expense',
     exportable: true,
@@ -94,6 +94,16 @@ export const specs: Record<string, BusinessSpec> = {
         label: '费用类别',
         type: 'text',
         defaultValue: 'other',
+      },
+      {
+        name: 'allocation_basis',
+        label: '分摊依据',
+        type: 'select',
+        defaultValue: 'sales',
+        options: [
+          { value: 'sales', label: '销售额' },
+          { value: 'units', label: '销量' },
+        ],
       },
       { name: 'notes', label: '备注', type: 'textarea' },
     ],
@@ -168,6 +178,7 @@ export const specs: Record<string, BusinessSpec> = {
     columns: [
       { key: 'order_id', label: '订单 ID' },
       { key: 'settlement_id', label: '结算单 ID' },
+      { key: 'currency', label: '币种' },
       { key: 'gross', label: '订单金额', kind: 'money' },
       { key: 'fees', label: '平台费用', kind: 'money' },
       { key: 'net', label: '应回款', kind: 'money' },

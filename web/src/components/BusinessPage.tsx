@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { App, Button, Space, Modal, Form } from 'antd';
-import { ResourcePage } from './ResourcePage.tsx';
+import { ResourcePage, type ResourcePageProps } from './ResourcePage.tsx';
 import { FieldControl, formValuesToBody } from './EntityForm.tsx';
 import { DescriptionList } from './DetailDrawer.tsx';
 import { PermissionGate } from './PermissionGate.tsx';
@@ -45,6 +45,8 @@ export interface BusinessSpec {
     label: string;
     kind?: 'money' | 'number' | 'percent';
   }>;
+  batchActions?: ResourcePageProps<BusinessRow>['batchActions'];
+  importConfig?: ResourcePageProps<BusinessRow>['importConfig'];
 }
 export function BusinessPage({ spec }: { spec: BusinessSpec }) {
   const [actionForm] = Form.useForm();
@@ -118,6 +120,8 @@ export function BusinessPage({ spec }: { spec: BusinessSpec }) {
         disableExport={!spec.exportable}
         defaultSort="-id"
         actionsColumnWidth={240}
+        batchActions={spec.batchActions}
+        importConfig={spec.importConfig}
         columns={spec.columns.map((col) => ({
           title: col.label,
           dataIndex: col.key,

@@ -11,7 +11,7 @@ import { exportData, readUpload, sheetToRecords, uploadedRecords } from '../../c
 import { maybeJson } from '../../lib/json.ts';
 import { nextNo } from '../../db/seed.ts';
 import { latestForDoc, onApprovalFinal, submitApproval } from '../../lib/approvals.ts';
-import { postMovement, postMovements } from '../inventory/stock.ts';
+import { postMovement, postMovements,getStock } from '../inventory/stock.ts';
 import { parseXlsx } from '../../lib/xlsx.ts';
 import { registerDocType } from '../system/routes/approvals.ts';
 
@@ -335,7 +335,7 @@ routes.post('/orders/:id/receive', requirePerm('supply:purchase_order:write'), a
   const id = idParam(c);
   const po = db.findById<{ id: number; status: string; warehouse_id: number; po_no: string }>('purchase_orders', id);
   if (!po) throw notFound('采购单不存在');
-  if (!['approved', 'partially_received', 'pending_approval'].includes(po.status)) throw badRequest('只有已审批（或部分收货）的采购单可以收货');
+  if (!['approved', 'partially_received'].includes(po.status)) throw badRequest('只有已审批（或部分收货）的采购单可以收货');
   const body = await parseBody(c, z.object({ items: z.array(z.object({ item_id: z.number(), qty: z.number().positive(), unit_cost: z.number().min(0).optional(), lot_no: z.string().optional(), quality: z.enum(['passed', 'pending', 'failed']).default('passed') })).min(1), remark: z.string().optional() }));
   const at = new Date().toISOString();
   const result = db.tx(() => {
@@ -349,6 +349,10 @@ routes.post('/orders/:id/receive', requirePerm('supply:purchase_order:write'), a
       db.run('UPDATE purchase_order_items SET received_qty = received_qty + ?, qualified_qty = qualified_qty + ?, defective_qty = defective_qty + ? WHERE id = ?', r.qty, r.quality === 'passed' ? r.qty : 0, r.quality === 'failed' ? r.qty : 0, item.id);
     }
     postMovements(db, movements);
+    if(db.has('quality_checks')) for(const r of body.items) if(r.quality==='pending'){
+      const item=db.findById<PoItem>('purchase_order_items',r.item_id)!;
+      db.insert('quality_checks',{qc_no:nextNo(db,'quality_check','QC'),warehouse_id:po.warehouse_id,sku_id:item.sku_id,qty:r.qty,status:'pending',source_type:'purchase_order_item',source_id:item.id,notes:`采购收货 ${po.po_no} 待检`});
+    }
     recalc(db, id);
     return movements.length;
   });
@@ -509,10 +513,16 @@ routes.post('/payment-requests/:id/pay', requirePerm('supply:payment_request:wri
   const user = c.get('user');
   const pr = db.findById<{ id: number; status: string; po_id: number | null; supplier_id: number; amount: number }>('payment_requests', idParam(c));
   if (!pr) throw notFound('请款单不存在');
-  if (pr.status !== 'approved' && pr.status !== 'pending_approval') throw badRequest('只有审批通过的请款单可以付款');
+  if (pr.status !== 'approved') throw badRequest('只有审批通过的请款单可以付款');
   const body = await parseBody(c, z.object({ amount: z.number().positive().optional(), method: z.enum(['bank', 'alipay', 'wechat', '1688', 'other']).default('bank'), paid_at: z.string().optional(), voucher_no: z.string().optional(), remarks: z.string().optional() }));
   const amount = body.amount ?? pr.amount;
+  if (Math.abs(amount - pr.amount) > 0.005) throw badRequest('付款金额必须与已审批请款金额一致；需要调整时请重新提交请款');
   db.tx(() => {
+    if (pr.po_id) {
+      const po = db.findById<{total_amount:number;paid_amount:number;status:string}>('purchase_orders',pr.po_id);
+      if (!po || po.status === 'cancelled') throw badRequest('关联采购单不存在或已取消');
+      if (amount > po.total_amount - po.paid_amount + 0.005) throw badRequest('付款金额超过采购单当前未付余额');
+    }
     db.insert('payments', { request_id: pr.id, po_id: pr.po_id, supplier_id: pr.supplier_id, amount, method: body.method, paid_at: body.paid_at ? `${body.paid_at}T00:00:00Z` : new Date().toISOString(), voucher_no: body.voucher_no ?? null, created_by: user.id, remarks: body.remarks ?? null });
     db.update('payment_requests', pr.id, { status: 'paid', paid_at: new Date().toISOString(), method: body.method });
     if (pr.po_id) db.run('UPDATE purchase_orders SET paid_amount = paid_amount + ? WHERE id = ?', amount, pr.po_id);
@@ -573,7 +583,15 @@ routes.put('/returns/:id/status', requirePerm('supply:purchase_return:write'), a
   if (!RETURN_FLOW[row.status]?.includes(body.status)) throw badRequest(`状态不能从 ${row.status} 变为 ${body.status}`);
   if (body.status === 'shipped') {
     const items = maybeJson<Array<{ sku_id: number; qty: number }>>(row.items, []);
-    postMovements(db, items.map((it) => ({ sku_id: it.sku_id, warehouse_id: row.warehouse_id, qty: -it.qty, type: 'other_out', ref_type: 'purchase_returns', ref_id: id, occurred_at: new Date().toISOString(), created_by: user.id, remark: '退供应商' })));
+    db.tx(()=>{
+      for(const it of items){
+        const stock=getStock(db,it.sku_id,row.warehouse_id);
+        const damaged=Math.min(stock.damaged,it.qty);
+        const available=it.qty-damaged;
+        if(available>stock.available-stock.reserved) throw badRequest(`SKU#${it.sku_id} 可退库存不足`);
+        for(const [bucket,qty] of [['damaged',damaged],['available',available]] as const) if(qty>0) postMovement(db,{sku_id:it.sku_id,warehouse_id:row.warehouse_id,qty:-qty,type:'other_out',bucket,ref_type:'purchase_returns',ref_id:id,created_by:user.id,remark:'退供应商'});
+      }
+    });
   }
   db.update('purchase_returns', id, { status: body.status, shipped_at: body.status === 'shipped' || body.status === 'completed' ? new Date().toISOString() : undefined, completed_at: body.status === 'completed' ? new Date().toISOString() : undefined } as Record<string, unknown>);
   return ok(c, db.get(`${RETURN_SELECT} WHERE r.id = ?`, id));

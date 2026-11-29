@@ -7,6 +7,8 @@ import type { CondList } from '../../../db/db.ts';
 import { exportData } from '../../../core/transfer.ts';
 import { maybeJson } from '../../../lib/json.ts';
 import { nextNo } from '../../../db/seed.ts';
+import { appendStoreScope } from '../access.ts';
+import { allowedStores } from '../../../lib/resource.ts';
 
 export const customersRouter = new Hono<AppEnv>();
 
@@ -20,6 +22,7 @@ function customerWhere(c: AppContext): { sql: string; params: unknown[] } {
   const q = parseQuery(c, customerQuery);
   const parts: string[] = [];
   const params: unknown[] = [];
+  appendStoreScope(c, 'cu.store_id', parts, params);
   if (q.keyword) parts.push('(cu.name LIKE ? OR cu.email LIKE ? OR cu.buyer_id LIKE ?)'), params.push(`%${q.keyword}%`, `%${q.keyword}%`, `%${q.keyword}%`);
   if (q.store_id) parts.push('cu.store_id = ?'), params.push(q.store_id);
   if (q.country) parts.push('cu.country = ?'), params.push(q.country);
@@ -43,7 +46,7 @@ customersRouter.get('/customers', requirePerm('ops:customer:read'), (c) => {
   const order = sort.filter((s) => allowed.has(s.replace(/^-/, ''))).map((s) => `cu.${s.replace(/^-/, '')} ${s.startsWith('-') ? 'DESC NULLS LAST' : 'ASC'}`);
   const total = db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM customers cu JOIN stores st ON st.id = cu.store_id${where.sql}`, ...where.params)!.n;
   const items = db.all(`${CUSTOMER_SELECT}${where.sql} ORDER BY ${order.length ? order.join(', ') : 'cu.id'} LIMIT ? OFFSET ?`, ...where.params, pageSize, (page - 1) * pageSize).map(decorate);
-  return paged(c, { items, total, page, pageSize }, { summary: { total, buyers: db.get<{ n: number; spent: number; repeat: number }>('SELECT COUNT(*) n, SUM(total_spent) spent, SUM(CASE WHEN orders_count > 1 THEN 1 ELSE 0 END) repeat FROM customers WHERE orders_count > 0') } });
+  return paged(c, { items, total, page, pageSize }, { summary: { total, buyers: db.get<{ n: number; spent: number; repeat: number }>(`SELECT COUNT(*) n, SUM(cu.total_spent) spent, SUM(CASE WHEN cu.orders_count > 1 THEN 1 ELSE 0 END) repeat FROM customers cu JOIN stores st ON st.id=cu.store_id${where.sql}${where.sql ? ' AND' : ' WHERE'} cu.orders_count > 0`, ...where.params) } });
 });
 
 customersRouter.get('/customers/:id', requirePerm('ops:customer:read'), (c) => {
@@ -58,7 +61,7 @@ customersRouter.get('/customers/:id', requirePerm('ops:customer:read'), (c) => {
     id,
   );
   // RMA data belongs to the customer-service module; it is optional at this layer
-  const rmas = db.tableNames().includes('rmas') ? db.all('SELECT r.*, r.reason FROM rmas r WHERE r.customer_id = ? ORDER BY r.id DESC LIMIT 20', id) : [];
+  const rmas = db.has('rma_orders') ? db.all('SELECT r.* FROM rma_orders r JOIN orders o ON o.id=r.order_id WHERE o.customer_id=? ORDER BY r.id DESC LIMIT 20', id) : [];
   return ok(c, { ...row, tags: maybeJson(row.tags, []), orders, rmas });
 });
 
@@ -88,6 +91,7 @@ customersRouter.get('/promotions', requirePerm('ops:promotion:read'), (c) => {
   const q = parseQuery(c, z.object({ store_id: z.coerce.number().optional(), status: z.string().optional(), type: z.string().optional(), keyword: z.string().optional(), from: z.string().optional(), to: z.string().optional() }));
   const parts: string[] = [];
   const params: unknown[] = [];
+  appendStoreScope(c, 'p.store_id', parts, params);
   if (q.store_id) parts.push('p.store_id = ?'), params.push(q.store_id);
   if (q.status) parts.push('p.status = ?'), params.push(q.status);
   if (q.type) parts.push('p.type = ?'), params.push(q.type);
@@ -99,7 +103,8 @@ customersRouter.get('/promotions', requirePerm('ops:promotion:read'), (c) => {
   const order = sort.filter((s) => allowed.has(s.replace(/^-/, ''))).map((s) => `p.${s.replace(/^-/, '')} ${s.startsWith('-') ? 'DESC' : 'ASC'}`);
   const total = db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM promotions p LEFT JOIN listings l ON l.id = p.listing_id JOIN stores st ON st.id = p.store_id${where}`, ...params)!.n;
   const items = db.all(`${PROMO_SELECT}${where} ORDER BY ${order.length ? order.join(', ') : 'p.id DESC'} LIMIT ? OFFSET ?`, ...params, pageSize, (page - 1) * pageSize);
-  return paged(c, { items, total, page, pageSize }, { summary: { total: db.count('promotions'), active: db.count('promotions', { status: 'active' }), scheduled: db.count('promotions', { status: 'scheduled' }), sales: db.get<{ v: number }>("SELECT SUM(sales_amount) v FROM promotions WHERE status IN ('active','ended')")?.v ?? 0 } });
+  const summary = db.get(`SELECT COUNT(*) total,COALESCE(SUM(p.status='active'),0) active,COALESCE(SUM(p.status='scheduled'),0) scheduled,COALESCE(SUM(CASE WHEN p.status IN ('active','ended') THEN p.sales_amount ELSE 0 END),0) sales FROM promotions p LEFT JOIN listings l ON l.id=p.listing_id JOIN stores st ON st.id=p.store_id${where}`, ...params);
+  return paged(c, { items, total, page, pageSize }, { summary });
 });
 
 const promoBody = z.object({ store_id: z.number(), listing_id: z.number().nullable().optional(), asin: z.string().optional(), type: z.enum(['deal', 'coupon', 'promo_code', 'prime_exclusive', 'bogo']), name: z.string().min(1), start_date: z.string(), end_date: z.string(), discount_type: z.enum(['percent', 'amount']), discount_value: z.number().positive(), budget: z.number().nullable().optional(), notes: z.string().optional(), status: z.enum(['scheduled', 'active', 'ended', 'cancelled']).optional() });
@@ -144,6 +149,8 @@ customersRouter.get('/removal-orders', requirePerm('supply:shipment:read'), (c) 
   const { page, pageSize, sort } = listQuery(c, { sort: ['-request_date'] });
   const q = parseQuery(c, z.object({ store_id: z.coerce.number().optional(), status: z.string().optional(), type: z.string().optional() }));
   const where: CondList = [];
+  const storeIds = allowedStores(c);
+  if (storeIds) where.push({field:'store_id',op:'in',value:storeIds});
   if (q.store_id) where.push({ field: 'store_id', value: q.store_id });
   if (q.status) where.push({ field: 'status', value: q.status });
   if (q.type) where.push({ field: 'type', value: q.type });

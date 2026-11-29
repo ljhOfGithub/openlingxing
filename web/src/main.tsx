@@ -12,6 +12,7 @@ import { buildRouter } from './app/router.tsx';
 import { buildTheme } from './theme.ts';
 import { useUiStore } from './stores/auth.ts';
 import './styles.css';
+import { installSimulation, isPagesDemo } from './demo/client.ts';
 
 dayjs.locale('zh-cn');
 dayjs.extend(relativeTime);
@@ -35,10 +36,20 @@ function Root() {
   );
 }
 
-createRoot(document.getElementById('root')!).render(
+async function start() {
+  if (isPagesDemo) {
+    document.getElementById('root')!.textContent='正在准备模拟数据，首次打开可能需要几秒…';
+    await installSimulation();
+  }
+  createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <QueryClientProvider client={queryClient}>
       <Root />
     </QueryClientProvider>
   </StrictMode>,
 );
+}
+void start().catch((error)=>{
+  const root=document.getElementById('root')!;
+  root.textContent=`模拟环境未能启动：${error instanceof Error ? error.message : String(error)}。请刷新后重试。`;
+});

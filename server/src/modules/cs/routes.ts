@@ -7,6 +7,7 @@ import {
   requirePerm,
   idParam,
   badRequest,
+  parse,
 } from '../../lib/http.ts';
 import {
   resource,
@@ -101,20 +102,21 @@ routes.post('/messages/:id/read', requirePerm('cs:message:write'), (c) => {
 });
 routes.post('/messages/import', requirePerm('cs:message:write'), async (c) => {
   const rows = uploadedRecords(await readUpload(c));
+  if (!rows.length) throw badRequest('导入文件没有邮件，请添加主题、正文和买家邮箱后重试');
   const storeId = Number(c.req.query('store_id'));
   checkStore(c, storeId);
   requireRow(c.get('db'), 'stores', storeId);
   const valid = rows.map((r) =>
-    z
-      .object({
+    parse(
+      z.object({
         subject: z.string().min(1),
         body: z.string().min(1),
         buyer_email: z.string().email(),
-      })
-      .parse(r),
+      }),
+      r,
+    ),
   );
-  return ok(c, {
-    imported: c.get('db').insertMany(
+  const imported = c.get('db').insertMany(
       'cs_messages',
       valid.map((r, i) => ({
         ...r,
@@ -122,8 +124,8 @@ routes.post('/messages/import', requirePerm('cs:message:write'), async (c) => {
         thread_id: `IM-${Date.now()}-${i}`,
         mode: 'demo',
       })),
-    ),
-  });
+    );
+  return ok(c, { imported, total: valid.length, success: imported, failed: 0, errors: [] });
 });
 resource(routes, {
   path: '/care-rules',
@@ -188,8 +190,13 @@ routes.post('/care-rules/:id/run', requirePerm('cs:care_email:write'), (c) => {
 routes.get('/email-stats', requirePerm('cs:email_stat:read'), (c) => {
   const db = c.get('db');
   const ids = allowedStores(c);
+  const storeId = Number(c.req.query('store_id')) || undefined;
+  if (storeId) checkStore(c, storeId);
   const rows = db.find<any>('cs_messages', {
-    where: ids ? [{ field: 'store_id', op: 'in', value: ids }] : [],
+    where: [
+      ...(ids ? [{ field: 'store_id', op: 'in' as const, value: ids }] : []),
+      ...(storeId ? [{ field: 'store_id', value: storeId }] : []),
+    ],
   });
   const inbound = rows.filter((r) => r.direction === 'inbound');
   const replied = inbound.filter((r) => r.replied_at);
@@ -278,16 +285,17 @@ resource(routes, {
     store_id: z.number(),
     order_id: z.number(),
     sku_id: z.number(),
-    qty: z.number().positive(),
+    qty: z.number().int().positive(),
     reason: z.string().min(1),
   }),
   beforeSave(c, b) {
     const order = requireRow(c.get('db'), 'orders', b.order_id);
     if (order.store_id !== b.store_id) throw badRequest('订单店铺不匹配');
-    const item = c
-      .get('db')
-      .findOne<any>('order_items', { order_id: b.order_id, sku_id: b.sku_id });
-    if (!item || b.qty > item.qty) throw badRequest('退货数量超过订单商品数量');
+    if (!['shipped','delivered'].includes(order.status)) throw badRequest('只有已发货或已送达订单可以申请退货');
+    const db=c.get('db');
+    const item = db.get<any>('SELECT SUM(qty) qty FROM order_items WHERE order_id=? AND sku_id=?',b.order_id,b.sku_id);
+    const existing = db.get<any>("SELECT COALESCE(SUM(qty),0) qty FROM rma_orders WHERE order_id=? AND sku_id=? AND status IN ('requested','received')",b.order_id,b.sku_id);
+    if (!item?.qty || b.qty+existing.qty > item.qty) throw badRequest('累计申请退货数量超过订单商品数量');
     return {
       ...b,
       rma_no: nextNo(c.get('db'), 'rma', 'RMA'),
@@ -313,16 +321,14 @@ routes.post('/rma/:id/receive', requirePerm('cs:rma:write'), async (c) => {
           r.sku_id,
         )
         .reduce((a, r) => a + r.qty, 0);
-      const item = db.findOne<any>('order_items', {
-        order_id: r.order_id,
-        sku_id: r.sku_id,
-      });
-      if (total + r.qty > item.qty)
+      const item = db.get<any>('SELECT SUM(qty) qty,SUM(qty*unit_cost_cny)/SUM(qty) unit_cost_cny FROM order_items WHERE order_id=? AND sku_id=?',r.order_id,r.sku_id);
+      if (!item?.qty || total + r.qty > item.qty)
         throw badRequest('累计退货数量超过订单商品数量');
       postMovement(db, {
         sku_id: r.sku_id,
         warehouse_id: b.warehouse_id,
         qty: r.qty,
+        unit_cost: Number.isFinite(item.unit_cost_cny) && item.unit_cost_cny > 0 ? item.unit_cost_cny : undefined,
         type: 'return_in',
         ref_type: 'rma',
         ref_id: r.id,

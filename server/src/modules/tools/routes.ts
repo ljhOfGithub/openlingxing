@@ -131,12 +131,15 @@ routes.post(
 );
 routes.get('/hijackers', requirePerm('tools:hijacker:read'), (c) => {
   const ids = allowedStores(c);
+  const storeId = Number(c.req.query('store_id')) || undefined;
+  if (storeId) checkStore(c, storeId);
   const items = c
     .get('db')
     .find('listings', {
       where: [
         { field: 'seller_count', op: 'gt', value: 1 },
         ...(ids ? [{ field: 'store_id', op: 'in' as const, value: ids }] : []),
+        ...(storeId ? [{ field: 'store_id', value: storeId }] : []),
       ],
     });
   return ok(c, {
@@ -147,6 +150,8 @@ routes.get('/hijackers', requirePerm('tools:hijacker:read'), (c) => {
 });
 routes.get('/new-arrivals', requirePerm('tools:new_arrival:read'), (c) => {
   const ids = allowedStores(c);
+  const storeId = Number(c.req.query('store_id')) || undefined;
+  if (storeId) checkStore(c, storeId);
   const since = new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10);
   const items = c
     .get('db')
@@ -154,6 +159,7 @@ routes.get('/new-arrivals', requirePerm('tools:new_arrival:read'), (c) => {
       where: [
         { field: 'launch_date', op: 'gte', value: since },
         ...(ids ? [{ field: 'store_id', op: 'in' as const, value: ids }] : []),
+        ...(storeId ? [{ field: 'store_id', value: storeId }] : []),
       ],
     });
   return ok(c, { items, total: items.length });
@@ -180,6 +186,11 @@ resource(routes, {
       throw badRequest('最低价不能超过最高价');
     const l = requireRow(c.get('db'), 'listings', merged.listing_id);
     if (l.store_id !== merged.store_id) throw badRequest('Listing 店铺不匹配');
+    if (merged.competitor_id) {
+      const competitor = requireRow(c.get('db'), 'competitors', merged.competitor_id);
+      if (competitor.store_id !== merged.store_id)
+        throw badRequest('竞品店铺不匹配，请使用同店铺币种的竞品价格');
+    }
     return b;
   },
 });
@@ -195,6 +206,8 @@ routes.post('/repricers/:id/run', requirePerm('tools:repricer:write'), (c) => {
       const competitor = r.competitor_id
         ? requireRow(db, 'competitors', r.competitor_id)
         : null;
+      if (l.store_id !== r.store_id || (competitor && competitor.store_id !== r.store_id))
+        throw badRequest('调价规则的 Listing 和竞品必须属于同一店铺');
       const target = Math.max(
         r.min_price,
         Math.min(r.max_price, competitor ? competitor.price - r.step : l.price),

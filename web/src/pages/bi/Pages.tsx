@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useLocation } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { App, Button, Input, Select, Space, Table, Upload, Alert } from 'antd';
@@ -9,6 +9,7 @@ import {
   type BusinessSpec,
 } from '../../components/BusinessPage.tsx';
 import { ChartCard } from '../../components/ChartCard.tsx';
+import { useAuthStore,useUiStore } from '../../stores/auth.ts';
 import { useOptions } from '../../api/hooks.ts';
 import { api } from '../../api/client.ts';
 import { PermissionGate } from '../../components/PermissionGate.tsx';
@@ -21,6 +22,9 @@ const dimensions = [
   ['parent_asin', '父 ASIN'],
   ['sku', 'SKU'],
   ['owner', '负责人'],
+  ['order', '订单'],
+  ['warehouse', '仓库'],
+  ['supplier', '供应商'],
 ].map(([value, label]) => ({ value: value!, label }));
 const metrics = [
   ['sales', '销售额'],
@@ -33,6 +37,18 @@ const metrics = [
   ['refunds', '退款件数'],
   ['conversion', '转化率'],
   ['acos', 'ACOS'],
+  ['profit', '利润'],
+  ['commission', '佣金'],
+  ['fulfillment', '配送费'],
+  ['purchase_cost', '采购成本'],
+  ['first_leg', '头程费用'],
+  ['expenses', '经营费用'],
+  ['margin', '利润率'],
+  ['inbound', '在途数量'],
+  ['reserved', '占用数量'],
+  ['locked', '锁定数量'],
+  ['damaged', '破损数量'],
+  ['paid', '已付金额'],
 ].map(([value, label]) => ({ value: value!, label }));
 const chartTypes = [
   ['bar', '柱形图'],
@@ -42,12 +58,10 @@ const chartTypes = [
   ['funnel', '漏斗图'],
 ].map(([value, label]) => ({ value: value!, label }));
 function option(items: any[], metric: string, type: string): EChartsOption {
-  const values = items
-    .slice(0, 60)
-    .map((r) => ({
-      name: String(r.name ?? r.key ?? r.date ?? ''),
-      value: Number(r[metric] ?? 0),
-    }));
+  const values = items.slice(0, 60).map((r) => ({
+    name: String(r.name ?? r.key ?? r.date ?? ''),
+    value: Number(r[metric] ?? 0),
+  }));
   return type === 'pie' || type === 'funnel'
     ? ({
         tooltip: { trigger: 'item' },
@@ -68,6 +82,7 @@ function option(items: any[], metric: string, type: string): EChartsOption {
 }
 export default function BiPages() {
   const key = useLocation().pathname.split('/').at(-1)!;
+  const canFinance=useAuthStore(s=>s.hasPerm('finance:profit:read'));
   if (key === 'analysis') return <Analysis />;
   if (key === 'dashboards') return <Dashboards />;
   if (key === 'sources') return <Sources />;
@@ -94,14 +109,14 @@ export default function BiPages() {
           ['inventory', '库存'],
           ['purchase', '采购'],
           ['upload', '导入数据'],
-        ].map(([value, label]) => ({ value: value!, label })),
+        ].filter(([value])=>value!=='profit' || canFinance).map(([value, label]) => ({ value: value!, label })),
       },
       {
         name: 'dimension',
         label: '默认维度',
-        type: 'select',
-        defaultValue: 'day',
-        options: dimensions,
+        type: 'text',
+        placeholder: '留空使用该类型默认维度；导入数据填写实际列名',
+        help: '销售可用day/store/sku等；利润day/store/order；库存sku/warehouse；采购supplier/warehouse/day；导入数据使用CSV/XLSX列名。',
       },
       {
         name: 'source_id',
@@ -117,19 +132,48 @@ function Analysis() {
   const { message } = App.useApp();
   const datasets = useOptions('/api/bi/datasets');
   const [id, setId] = useState<number>();
+  const storeId = useUiStore((s) => s.storeId);
+  const available = useQuery<{ dimensions: string[]; metrics: string[] }>({
+    queryKey: ['bi-dataset-options', id],
+    queryFn: () => api.get(`/api/bi/datasets/${id}/options`),
+    enabled: !!id,
+  });
+  const dimensionOptions = (available.data?.dimensions ?? []).map((value) => ({
+    value,
+    label: dimensions.find((d) => d.value === value)?.label ?? value,
+  }));
+  const metricOptions = (available.data?.metrics ?? []).map((value) => ({
+    value,
+    label: metrics.find((m) => m.value === value)?.label ?? value,
+  }));
   const [dimension, setDimension] = useState('day');
   const [metric, setMetric] = useState('sales');
   const [type, setType] = useState('bar');
   const [name, setName] = useState('');
   const [data, setData] = useState<any>();
   const [busy, setBusy] = useState(false);
+  const selection = useRef('');
+  selection.current = `${id}:${dimension}:${metric}:${storeId}`;
+  useEffect(() => {
+    if (!available.data) return;
+    if (!available.data.dimensions.includes(dimension))
+      setDimension(available.data.dimensions[0] ?? '');
+    if (!available.data.metrics.includes(metric))
+      setMetric(available.data.metrics[0] ?? '');
+  }, [available.data, dimension, metric]);
+  useEffect(() => setData(undefined), [id, dimension, metric, storeId]);
   const run = async () => {
     if (!id) return;
     setBusy(true);
     try {
-      setData(
-        await api.post('/api/bi/query', { dataset_id: id, dimension, metric }),
-      );
+      const requested = selection.current;
+      const result = await api.post('/api/bi/query', {
+        dataset_id: id,
+        dimension,
+        metric,
+        store_id: storeId ?? undefined,
+      });
+      if (selection.current === requested) setData(result);
     } catch (e) {
       message.error((e as Error).message);
     } finally {
@@ -141,23 +185,24 @@ function Analysis() {
       title="自助分析"
       desc="选择数据集、维度和指标，预览图表后保存；50 种类型与指标组合可直接使用。"
     >
+      {available.error && <Alert type="warning" showIcon message={(available.error as Error).message} style={{marginBottom:12}}/>}
       <Space wrap style={{ marginBottom: 16 }}>
         <Select
           placeholder="选择数据集"
           style={{ width: 220 }}
-          options={datasets.options}
+          options={datasets.options.filter(option=>option.raw.can_query!==false)}
           onChange={setId}
         />
         <Select
           value={dimension}
           style={{ width: 140 }}
-          options={dimensions}
+          options={dimensionOptions}
           onChange={setDimension}
         />
         <Select
           value={metric}
           style={{ width: 150 }}
-          options={metrics}
+          options={metricOptions}
           onChange={setMetric}
         />
         <Select
@@ -166,7 +211,12 @@ function Analysis() {
           options={chartTypes}
           onChange={setType}
         />
-        <Button type="primary" loading={busy} onClick={() => void run()}>
+        <Button
+          type="primary"
+          loading={busy}
+          disabled={!id || available.isPending || available.isError || !dimension || !metric}
+          onClick={() => void run()}
+        >
           运行分析
         </Button>
         <Input
@@ -227,8 +277,9 @@ function Analysis() {
 function Dashboards() {
   const dashboards = useOptions('/api/bi/dashboards');
   const [id, setId] = useState<number>();
+  const storeId = useUiStore((s) => s.storeId);
   const q = useQuery({
-    queryKey: ['bi-dashboard', id],
+    queryKey: ['bi-dashboard', id, storeId],
     queryFn: () => api.get<any>(`/api/bi/dashboards/${id}/view`),
     enabled: !!id,
   });
@@ -269,6 +320,14 @@ function Dashboards() {
         </Button>
       </Space>
       {q.error && <Alert type="error" message={q.error.message} />}
+      {q.data?.hidden_charts > 0 && (
+        <Alert
+          type="info"
+          showIcon
+          message={`已隐藏 ${q.data.hidden_charts} 张无查看权限的利润图表`}
+          style={{ marginBottom: 16 }}
+        />
+      )}
       <div
         style={{
           display: 'grid',

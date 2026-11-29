@@ -467,27 +467,38 @@ routes.put(
     if (!['draft', 'rejected'].includes(row.status))
       throw badRequest('只有草稿 / 已驳回的发货单可以修改');
     const body = await parseBody(c, shipBody.partial());
-    if (body.items) {
-      db.run('DELETE FROM fba_shipment_items WHERE shipment_id = ?', id);
-      for (const it of body.items) {
-        const sku = db.findById<{ unit_cost: number }>('skus', it.sku_id);
-        if (!sku) throw badRequest(`SKU#${it.sku_id} 不存在`);
-        db.insert('fba_shipment_items', {
-          shipment_id: id,
-          sku_id: it.sku_id,
-          qty_planned: it.qty_planned,
-          unit_cost: sku.unit_cost,
-          box_no: it.box_no,
-        });
+    if (body.store_id !== undefined && !db.findById('stores', body.store_id))
+      throw badRequest('店铺不存在');
+    if (
+      body.warehouse_id !== undefined &&
+      !db.findById('warehouses', body.warehouse_id)
+    )
+      throw badRequest('仓库不存在');
+    if (body.items?.some((it) => !db.findById('skus', it.sku_id)))
+      throw badRequest('SKU 不存在');
+    return db.tx(() => {
+      if (body.items) {
+        db.run('DELETE FROM fba_shipment_items WHERE shipment_id = ?', id);
+        for (const it of body.items) {
+          const sku = db.findById<{ unit_cost: number }>('skus', it.sku_id);
+          if (!sku) throw badRequest(`SKU#${it.sku_id} 不存在`);
+          db.insert('fba_shipment_items', {
+            shipment_id: id,
+            sku_id: it.sku_id,
+            qty_planned: it.qty_planned,
+            unit_cost: sku.unit_cost,
+            box_no: it.box_no,
+          });
+        }
       }
-    }
-    db.update('fba_shipments', id, {
-      ...Object.fromEntries(
-        Object.entries(body).filter(([k]) => k !== 'items'),
-      ),
-      status: 'draft',
+      db.update('fba_shipments', id, {
+        ...Object.fromEntries(
+          Object.entries(body).filter(([k]) => k !== 'items'),
+        ),
+        status: 'draft',
+      });
+      return ok(c, shipOut(db, db.get(`${SHIP_SELECT} WHERE f.id = ?`, id)!));
     });
-    return ok(c, shipOut(db, db.get(`${SHIP_SELECT} WHERE f.id = ?`, id)!));
   },
 );
 
@@ -677,14 +688,20 @@ routes.post(
         items.map((it) => ({ sku_id: it.sku_id, qty: it.qty_planned }))
       ).map((s) => [s.sku_id, s.qty]),
     );
+    if (![...shippedQty.values()].some((qty) => qty > 0))
+      throw badRequest('实际发货数量必须大于 0');
     db.tx(() => {
-      postMovements(
+      const outbound = items.filter(
+        (it) => (shippedQty.get(it.sku_id) ?? 0) > 0,
+      );
+      const costs = postMovements(
         db,
-        items.map((it) => ({
+        outbound.map((it) => ({
           sku_id: it.sku_id,
           warehouse_id: row.warehouse_id as number,
           qty: -(shippedQty.get(it.sku_id) ?? 0),
           type: 'shipment_out',
+          reservation_qty: it.qty_planned,
           ref_type: 'fba_shipments',
           ref_id: id,
           occurred_at: at,
@@ -692,12 +709,19 @@ routes.post(
           remark: `FBA 发货 ${row.shipment_no}`,
         })),
       );
+      const costBySku = new Map(
+        outbound.map((it, i) => [
+          it.sku_id,
+          costs[i]!.cost / shippedQty.get(it.sku_id)!,
+        ]),
+      );
       for (const it of items) {
         reserve(db, it.sku_id, row.warehouse_id as number, it.qty_planned, -1);
         db.run(
-          'UPDATE fba_shipment_items SET qty_shipped = ?, label_count = ? WHERE shipment_id = ? AND sku_id = ?',
+          'UPDATE fba_shipment_items SET qty_shipped = ?, label_count = ?, unit_cost = ? WHERE shipment_id = ? AND sku_id = ?',
           shippedQty.get(it.sku_id) ?? 0,
           shippedQty.get(it.sku_id) ?? 0,
+          costBySku.get(it.sku_id) ?? it.unit_cost,
           id,
           it.sku_id,
         );
@@ -971,7 +995,9 @@ routes.get(
           name_en: string | null;
           declared_value: number | null;
           origin_country: string;
-        }>('SELECT p.id, p.hs_code, p.name_en, p.declared_value, p.origin_country FROM products p JOIN skus k ON k.product_id = p.id')
+        }>(
+          'SELECT p.id, p.hs_code, p.name_en, p.declared_value, p.origin_country FROM products p JOIN skus k ON k.product_id = p.id',
+        )
         .map((p) => [p.id, p]),
     );
     const productOf = new Map(
@@ -1262,6 +1288,39 @@ routes.get(
     );
   },
 );
+/** 海外仓库存概览（目标仓可售 / 在途 / 近 30 天周转） */
+routes.get(
+  '/overseas-orders/overview',
+  requirePerm('supply:overseas_stocking:read'),
+  (c) => {
+    const db = c.get('db');
+    const rows = db.all<{
+      id: number;
+      name: string;
+      country: string | null;
+      available: number;
+      in_transit: number;
+      skus: number;
+      value: number;
+    }>(
+      `SELECT w.id, w.name, w.country, COALESCE(SUM(s.available), 0) AS available, COALESCE(SUM(s.in_transit), 0) AS in_transit, SUM(CASE WHEN s.available > 0 THEN 1 ELSE 0 END) AS skus, 0 AS value
+     FROM warehouses w LEFT JOIN stock s ON s.warehouse_id = w.id WHERE w.type = 'overseas' GROUP BY w.id ORDER BY w.id`,
+    );
+    return ok(c, {
+      warehouses: rows,
+      in_transit_orders: db.count('overseas_stocking_orders', {
+        status: 'in_transit',
+      }),
+      packing_orders: db.count('overseas_stocking_orders', {
+        status: 'packing',
+      }),
+      pending_approval: db.count('overseas_stocking_orders', {
+        status: 'pending_approval',
+      }),
+    });
+  },
+);
+
 routes.get(
   '/overseas-orders/:id',
   requirePerm('supply:overseas_stocking:read'),
@@ -1316,6 +1375,11 @@ routes.post(
     const body = await parseBody(c, osBody);
     if (body.warehouse_id === body.source_warehouse_id)
       throw badRequest('目标仓与发货仓不能相同');
+    if (
+      !db.findById('warehouses', body.warehouse_id) ||
+      !db.findById('warehouses', body.source_warehouse_id)
+    )
+      throw badRequest('目标仓或发货仓不存在');
     const rows = body.items.map((it) => {
       const sku = db.findById<{ unit_cost: number; weight_g: number }>(
         'skus',
@@ -1503,72 +1567,76 @@ routes.post(
     );
     const at = new Date().toISOString();
     const items = osItems(db, id);
-    postMovements(
-      db,
-      items.map((it) => ({
-        sku_id: it.sku_id,
-        warehouse_id: row.source_warehouse_id as number,
-        qty: -it.qty_planned,
-        type: 'overseas_out',
-        ref_type: 'overseas_stocking',
-        ref_id: id,
-        occurred_at: at,
-        created_by: user.id,
-        remark: `海外仓备货 ${row.order_no}`,
-      })),
-    );
-    for (const it of items) {
-      reserve(
+    return db.tx(() => {
+      const costs = postMovements(
         db,
-        it.sku_id,
-        row.source_warehouse_id as number,
-        it.qty_planned,
-        -1,
+        items.map((it) => ({
+          sku_id: it.sku_id,
+          warehouse_id: row.source_warehouse_id as number,
+          qty: -it.qty_planned,
+          type: 'overseas_out',
+          reservation_qty: it.qty_planned,
+          ref_type: 'overseas_stocking',
+          ref_id: id,
+          occurred_at: at,
+          created_by: user.id,
+          remark: `海外仓备货 ${row.order_no}`,
+        })),
       );
-      db.run(
-        'UPDATE overseas_stocking_items SET qty_shipped = ? WHERE order_id = ? AND sku_id = ?',
-        it.qty_planned,
+      for (const [index, it] of items.entries()) {
+        reserve(
+          db,
+          it.sku_id,
+          row.source_warehouse_id as number,
+          it.qty_planned,
+          -1,
+        );
+        db.run(
+          'UPDATE overseas_stocking_items SET qty_shipped = ?, unit_cost = ? WHERE order_id = ? AND sku_id = ?',
+          it.qty_planned,
+          costs[index]!.cost / it.qty_planned,
+          id,
+          it.sku_id,
+        );
+        db.run(
+          'INSERT INTO stock (sku_id, warehouse_id, in_transit) VALUES (?, ?, ?) ON CONFLICT(sku_id, warehouse_id) DO UPDATE SET in_transit = in_transit + excluded.in_transit',
+          it.sku_id,
+          row.warehouse_id,
+          it.qty_planned,
+        );
+      }
+      const tracking =
+        body?.tracking_no ??
+        `HW${String(id).padStart(6, '0')}${String(row.warehouse_id)}`;
+      if (db.has('tracking_events'))
+        generateTracking(
+          db,
+          tracking,
+          'Shenzhen, CN',
+          String(row.warehouse_name),
+          'in_transit',
+        );
+      db.update('overseas_stocking_orders', id, {
+        status: 'in_transit',
+        shipped_at: at,
+        tracking_no: tracking,
+        ...(body?.chargeable_weight_kg !== undefined
+          ? { chargeable_weight_kg: body.chargeable_weight_kg }
+          : {}),
+        ...(body?.freight_cost !== undefined
+          ? { freight_cost: body.freight_cost }
+          : {}),
+      });
+      log(
+        db,
+        'overseas_stocking',
         id,
-        it.sku_id,
+        'ship',
+        `已发货，跟踪号 ${tracking}`,
+        user.id,
       );
-      db.run(
-        'INSERT INTO stock (sku_id, warehouse_id, in_transit) VALUES (?, ?, ?) ON CONFLICT(sku_id, warehouse_id) DO UPDATE SET in_transit = in_transit + excluded.in_transit',
-        it.sku_id,
-        row.warehouse_id,
-        it.qty_planned,
-      );
-    }
-    const tracking =
-      body?.tracking_no ??
-      `HW${String(id).padStart(6, '0')}${String(row.warehouse_id)}`;
-    if (db.has('tracking_events'))
-      generateTracking(
-        db,
-        tracking,
-        'Shenzhen, CN',
-        String(row.warehouse_name),
-        'in_transit',
-      );
-    db.update('overseas_stocking_orders', id, {
-      status: 'in_transit',
-      shipped_at: at,
-      tracking_no: tracking,
-      ...(body?.chargeable_weight_kg !== undefined
-        ? { chargeable_weight_kg: body.chargeable_weight_kg }
-        : {}),
-      ...(body?.freight_cost !== undefined
-        ? { freight_cost: body.freight_cost }
-        : {}),
+      return ok(c, osOut(db, db.get(`${OS_SELECT} WHERE o.id = ?`, id)!));
     });
-    log(
-      db,
-      'overseas_stocking',
-      id,
-      'ship',
-      `已发货，跟踪号 ${tracking}`,
-      user.id,
-    );
-    return ok(c, osOut(db, db.get(`${OS_SELECT} WHERE o.id = ?`, id)!));
   },
 );
 
@@ -1613,14 +1681,17 @@ routes.post(
         body.received.length ||
         body.received.some((r) => {
           const it = items.find((i) => i.sku_id === r.sku_id);
-          return !it || r.qty > it.qty_shipped;
+          return !it || r.qty > it.qty_shipped - it.qty_received;
         }))
     )
       throw badRequest('签收明细含重复、无关或超过发货数量的 SKU');
     const received = new Map(
       (
         body?.received ??
-        items.map((it) => ({ sku_id: it.sku_id, qty: it.qty_shipped }))
+        items.map((it) => ({
+          sku_id: it.sku_id,
+          qty: it.qty_shipped - it.qty_received,
+        }))
       ).map((r) => [r.sku_id, r.qty]),
     );
     const volumeKg = (it: OsItem) =>
@@ -1639,66 +1710,79 @@ routes.post(
     const totalMetric = items.reduce((a, it) => a + metric(it), 0);
     const freight = Number(row.freight_cost);
     const at = new Date().toISOString();
-    postMovements(
-      db,
-      items.map((it) => {
-        const share =
-          freight && totalMetric ? (metric(it) / totalMetric) * freight : 0;
-        const perUnit = round2(
-          it.unit_cost + share / Math.max(1, it.qty_shipped),
-        );
-        db.run(
-          'UPDATE overseas_stocking_items SET qty_received = ?, allocated_cost = ? WHERE order_id = ? AND sku_id = ?',
-          received.get(it.sku_id) ?? 0,
-          round2(share / Math.max(1, it.qty_shipped)),
-          id,
-          it.sku_id,
-        );
-        return {
-          sku_id: it.sku_id,
-          warehouse_id: row.warehouse_id as number,
-          qty: received.get(it.sku_id) ?? 0,
-          type: 'overseas_in',
-          ref_type: 'overseas_stocking',
-          ref_id: id,
-          unit_cost: perUnit,
-          lot_no: `${row.order_no}`,
-          occurred_at: at,
-          created_by: user.id,
-          remark: `海外仓入库 ${row.order_no}（头程按 ${basis} 分摊）`,
-        };
-      }),
-    );
-    for (const it of items)
-      db.run(
-        'UPDATE stock SET in_transit = MAX(0, in_transit - ?) WHERE sku_id = ? AND warehouse_id = ?',
-        it.qty_planned,
-        it.sku_id,
-        row.warehouse_id,
+    const incoming = items.filter((it) => (received.get(it.sku_id) ?? 0) > 0);
+    if (!incoming.length) throw badRequest('本次签收数量必须大于 0');
+    if (
+      items.some((it) => it.qty_received > 0) &&
+      basis !== row.allocation_basis
+    )
+      throw badRequest('部分签收后不能修改头程分摊方式');
+    return db.tx(() => {
+      postMovements(
+        db,
+        incoming.map((it) => {
+          const share =
+            freight && totalMetric ? (metric(it) / totalMetric) * freight : 0;
+          const perUnit = round2(
+            it.unit_cost + share / Math.max(1, it.qty_shipped),
+          );
+          db.run(
+            'UPDATE overseas_stocking_items SET qty_received = ?, allocated_cost = ? WHERE order_id = ? AND sku_id = ?',
+            it.qty_received + (received.get(it.sku_id) ?? 0),
+            round2(share / Math.max(1, it.qty_shipped)),
+            id,
+            it.sku_id,
+          );
+          return {
+            sku_id: it.sku_id,
+            warehouse_id: row.warehouse_id as number,
+            qty: received.get(it.sku_id) ?? 0,
+            type: 'overseas_in',
+            ref_type: 'overseas_stocking',
+            ref_id: id,
+            unit_cost: perUnit,
+            lot_no: `${row.order_no}`,
+            occurred_at: at,
+            created_by: user.id,
+            remark: `海外仓入库 ${row.order_no}（头程按 ${basis} 分摊）`,
+          };
+        }),
       );
-    db.update('overseas_stocking_orders', id, {
-      status: 'received',
-      received_at: at,
-      allocation_basis: basis,
-    });
-    if (db.has('tracking_events') && row.tracking_no)
-      db.insert('tracking_events', {
-        tracking_no: row.tracking_no as string,
-        occurred_at: at,
-        location: String(row.warehouse_name),
-        status: 'delivered',
-        description: '海外仓已签收入库',
-        source: 'demo',
+      for (const it of incoming)
+        db.run(
+          'UPDATE stock SET in_transit = MAX(0, in_transit - ?) WHERE sku_id = ? AND warehouse_id = ?',
+          received.get(it.sku_id)!,
+          it.sku_id,
+          row.warehouse_id,
+        );
+      const complete = items.every(
+        (it) =>
+          it.qty_received + (received.get(it.sku_id) ?? 0) >= it.qty_shipped,
+      );
+      db.update('overseas_stocking_orders', id, {
+        status: complete ? 'received' : 'in_transit',
+        received_at: complete ? at : null,
+        allocation_basis: basis,
       });
-    log(
-      db,
-      'overseas_stocking',
-      id,
-      'receive',
-      `海外仓签收，${items.length} 个 SKU 入库`,
-      user.id,
-    );
-    return ok(c, osOut(db, db.get(`${OS_SELECT} WHERE o.id = ?`, id)!));
+      if (complete && db.has('tracking_events') && row.tracking_no)
+        db.insert('tracking_events', {
+          tracking_no: row.tracking_no as string,
+          occurred_at: at,
+          location: String(row.warehouse_name),
+          status: 'delivered',
+          description: '海外仓已签收入库',
+          source: 'demo',
+        });
+      log(
+        db,
+        'overseas_stocking',
+        id,
+        'receive',
+        `海外仓签收，${items.length} 个 SKU 入库`,
+        user.id,
+      );
+      return ok(c, osOut(db, db.get(`${OS_SELECT} WHERE o.id = ?`, id)!));
+    });
   },
 );
 
@@ -1743,39 +1827,6 @@ routes.post(
       c.get('user').id,
     );
     return ok(c, { status: 'cancelled' });
-  },
-);
-
-/** 海外仓库存概览（目标仓可售 / 在途 / 近 30 天周转） */
-routes.get(
-  '/overseas-orders/overview',
-  requirePerm('supply:overseas_stocking:read'),
-  (c) => {
-    const db = c.get('db');
-    const rows = db.all<{
-      id: number;
-      name: string;
-      country: string | null;
-      available: number;
-      in_transit: number;
-      skus: number;
-      value: number;
-    }>(
-      `SELECT w.id, w.name, w.country, COALESCE(SUM(s.available), 0) AS available, COALESCE(SUM(s.in_transit), 0) AS in_transit, SUM(CASE WHEN s.available > 0 THEN 1 ELSE 0 END) AS skus, 0 AS value
-     FROM warehouses w LEFT JOIN stock s ON s.warehouse_id = w.id WHERE w.type = 'overseas' GROUP BY w.id ORDER BY w.id`,
-    );
-    return ok(c, {
-      warehouses: rows,
-      in_transit_orders: db.count('overseas_stocking_orders', {
-        status: 'in_transit',
-      }),
-      packing_orders: db.count('overseas_stocking_orders', {
-        status: 'packing',
-      }),
-      pending_approval: db.count('overseas_stocking_orders', {
-        status: 'pending_approval',
-      }),
-    });
   },
 );
 

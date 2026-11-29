@@ -11,6 +11,9 @@
  */
 import type { Db } from '../../db/db.ts';
 import { maybeJson } from '../../lib/json.ts';
+import { badRequest, notFound } from '../../lib/http.ts';
+import { nextNo } from '../../db/seed.ts';
+import { postOrderShipment } from './fulfillment.ts';
 
 export interface RuleCondition {
   field: string;
@@ -90,32 +93,50 @@ function fakeTracking(): string {
 }
 
 /** Apply every enabled rule to all open FBM orders. Returns a per-rule summary. */
-export function applyRules(db: Db, opts: { orderIds?: number[]; ruleIds?: number[] } = {}): Array<{ rule_id: number; name: string; type: string; affected: number }> {
+export function applyRules(db: Db, opts: { orderIds?: number[]; ruleIds?: number[]; storeIds?: number[]; dryRun?: boolean } = {}): Array<{ rule_id: number; name: string; type: string; affected: number }> {
+  if (opts.dryRun) {
+    const rollback = Symbol('rule-dry-run');
+    let result: Array<{rule_id:number;name:string;type:string;affected:number}> = [];
+    try {
+      db.tx(() => { result = applyRules(db, {...opts,dryRun:false}); throw rollback; });
+    } catch (error) { if (error !== rollback) throw error; }
+    return result;
+  }
   const rules = loadRules(db).filter((r) => !opts.ruleIds || opts.ruleIds.includes(r.id));
   const open = db.all<Record<string, unknown>>(
-    `SELECT * FROM orders WHERE fulfillment IN ('FBM','SEMI') AND status NOT IN ('delivered','cancelled','canceled','unpaid') ${opts.orderIds ? `AND id IN (${opts.orderIds.map(() => '?').join(',')})` : ''} ORDER BY purchase_at`,
+    `SELECT * FROM orders WHERE fulfillment IN ('FBM','SEMI') AND status NOT IN ('delivered','shipped','cancelled','canceled','unpaid') ${opts.orderIds ? `AND id IN (${opts.orderIds.map(() => '?').join(',') || 'NULL'})` : ''} ${opts.storeIds ? `AND store_id IN (${opts.storeIds.map(() => '?').join(',') || 'NULL'})` : ''} ORDER BY purchase_at`,
     ...(opts.orderIds ?? []),
+    ...(opts.storeIds ?? []),
   );
   const summary: Array<{ rule_id: number; name: string; type: string; affected: number }> = [];
   return db.tx(() => {
     for (const rule of rules) {
+      const currentOpen = open.map((o) => db.findById<Record<string, unknown>>('orders', Number(o.id)))
+        .filter((o): o is Record<string,unknown> => !!o && !['delivered','shipped','cancelled','canceled','unpaid'].includes(String(o.status)));
       let affected = 0;
       if (rule.platform && rule.platform !== 'fbm') continue;
       if (rule.type === 'merge') {
         const hours = Number(rule.conditions.find((c) => c.op === 'same_buyer')?.value ?? 24);
         const groups = new Map<string, Record<string, unknown>[]>();
-        for (const o of open) {
+        for (const o of currentOpen) {
+          if (!o.customer_id) continue;
           if (!rule.conditions.every((c) => c.op === 'same_buyer' || matches([c], orderCtx(db, o)))) continue;
-          const key = `${o.customer_id}|${String(o.purchase_at).slice(0, 13)}`;
+          const key = `${o.store_id}|${o.currency}|${o.customer_id}`;
           groups.set(key, [...(groups.get(key) ?? []), o]);
         }
         for (const group of groups.values()) {
-          if (group.length < 2) continue;
-          const merged = mergeOrders(db, group.map((g) => g.id as number));
-          if (merged) affected += group.length - 1;
+          const pending = [...group];
+          while (pending.length) {
+            const first = pending.shift()!;
+            const cluster = [first];
+            while (pending.length && Date.parse(String(pending[0]!.purchase_at)) - Date.parse(String(first.purchase_at)) <= Math.max(0,hours) * 3600000) cluster.push(pending.shift()!);
+            if (cluster.length < 2) continue;
+            const merged = mergeOrders(db, cluster.map((g) => g.id as number));
+            if (merged) affected += cluster.length - 1;
+          }
         }
       } else if (rule.type === 'split') {
-        for (const o of open) {
+        for (const o of currentOpen) {
           if (rule.actions.manual_only) continue;
           const ctx = orderCtx(db, o);
           if (ctx.items.length < 2 || !matches(rule.conditions, ctx)) continue;
@@ -123,13 +144,14 @@ export function applyRules(db: Db, opts: { orderIds?: number[]; ruleIds?: number
           affected++;
         }
       } else {
-        for (const o of open) {
+        for (const o of currentOpen) {
           const ctx = orderCtx(db, o);
           if (!matches(rule.conditions, ctx)) continue;
           const patch: Record<string, unknown> = { rule_applied: rule.name };
           switch (rule.type) {
             case 'auto_ship':
               if (o.status === 'awaiting_shipment' || o.status === 'awaiting_label' || o.status === 'pending') {
+                postOrderShipment(db,Number(o.id));
                 patch.status = 'shipped';
                 patch.tracking_no = fakeTracking();
                 patch.carrier = rule.actions.carrier ?? '云途';
@@ -178,14 +200,22 @@ export function applyRules(db: Db, opts: { orderIds?: number[]; ruleIds?: number
 
 /** Merge `ids` into the oldest order. Returns the surviving order id, or null when nothing to merge. */
 export function mergeOrders(db: Db, ids: number[]): number | null {
+  return db.tx(() => mergeOrdersAtomic(db, ids));
+}
+function mergeOrdersAtomic(db: Db, ids: number[]): number | null {
+  if (new Set(ids).size !== ids.length) throw badRequest('合并订单不能重复');
   const orders = db.all<Record<string, unknown>>(`SELECT * FROM orders WHERE id IN (${ids.map(() => '?').join(',')}) AND status NOT IN ('cancelled','canceled') ORDER BY purchase_at, id`, ...ids);
   if (orders.length < 2) return null;
+  const identity = (o:Record<string,unknown>) => `${o.store_id}|${o.currency}|${o.customer_id ? `id:${o.customer_id}` : `email:${String(o.buyer_email ?? '').toLowerCase()}`}`;
+  if (orders.some((o) => !['FBM','SEMI'].includes(String(o.fulfillment)) || ['shipped','delivered'].includes(String(o.status)))) throw badRequest('只有未发货的自发货订单可以合并');
+  if (orders.some((o) => !o.customer_id && !o.buyer_email) || new Set(orders.map(identity)).size !== 1) throw badRequest('只能合并同店铺、同币种、同一已识别买家的订单');
   const target = orders[0]!;
   const rest = orders.slice(1);
   let qty = Number(target.qty);
   let subtotal = Number(target.subtotal);
   let shipping = Number(target.shipping);
   let tax = Number(target.tax);
+  let discount = Number(target.discount);
   let total = Number(target.total);
   let itemsCount = Number(target.items_count);
   const mergedFrom = [...maybeJson<number[]>(target.merged_from, [])];
@@ -195,12 +225,13 @@ export function mergeOrders(db: Db, ids: number[]): number | null {
     subtotal += Number(o.subtotal);
     shipping += Number(o.shipping);
     tax += Number(o.tax);
+    discount += Number(o.discount);
     total += Number(o.total);
     itemsCount += Number(o.items_count);
     mergedFrom.push(o.id as number);
     db.update('orders', o.id as number, { is_replaced: 1, replaced_by: String(target.order_no), status: 'cancelled', notes: `已合并至 ${target.order_no}` });
   }
-  db.update('orders', target.id as number, { qty, subtotal, shipping, tax, total, items_count: itemsCount, merged_from: mergedFrom, last_update: new Date().toISOString() });
+  db.update('orders', target.id as number, { qty, subtotal, shipping, tax, discount, total, items_count: itemsCount, merged_from: mergedFrom, last_update: new Date().toISOString() });
   return target.id as number;
 }
 
@@ -209,6 +240,38 @@ export function mergeOrders(db: Db, ids: number[]): number | null {
  * additional listing group); with `{itemId: qty}` the given quantities are moved into one new order.
  */
 export function splitOrder(db: Db, orderId: number, itemQuantities?: Record<number, number>): number[] {
+  return db.tx(() => {
+    const original = db.findById<Record<string,unknown>>('orders',orderId);
+    if (!original) throw notFound('订单不存在');
+    if (!['FBM','SEMI'].includes(String(original.fulfillment)) || ['shipped','delivered','cancelled','canceled'].includes(String(original.status))) throw badRequest('只有未发货的自发货订单可以拆分');
+    const before = db.find<Record<string,unknown>>('order_items',{where:{order_id:orderId}});
+    if (itemQuantities && Object.keys(itemQuantities).length) {
+      let selected = 0;
+      for (const [id,qty] of Object.entries(itemQuantities)) {
+        const item = before.find((it) => Number(it.id) === Number(id));
+        if (!item || !Number.isInteger(qty) || qty <= 0 || qty >= Number(item.qty)) throw badRequest('拆分商品或数量不正确');
+        selected += qty;
+      }
+      if (selected >= Number(original.qty)) throw badRequest('拆分后原订单至少保留一件商品');
+    }
+    const created = splitOrderAtomic(db,orderId,itemQuantities);
+    if (!created.length) return created;
+    const allocated = {shipping:0,tax:0,discount:0,total:0};
+    for (const id of created) {
+      const child = db.findById<any>('orders',id)!;
+      const ratio = Number(original.subtotal) > 0 ? child.subtotal / Number(original.subtotal) : child.qty / Math.max(1,Number(original.qty));
+      const shipping = round2(Number(original.shipping) * ratio);
+      const tax = round2(Number(original.tax) * ratio);
+      const discount = round2(Number(original.discount) * ratio);
+      const total = round2(child.subtotal + shipping + tax - discount);
+      db.update('orders',id,{shipping,tax,discount,total});
+      allocated.shipping += shipping; allocated.tax += tax; allocated.discount += discount; allocated.total += total;
+    }
+    db.update('orders',orderId,{shipping:round2(Number(original.shipping)-allocated.shipping),tax:round2(Number(original.tax)-allocated.tax),discount:round2(Number(original.discount)-allocated.discount),total:round2(Number(original.total)-allocated.total)});
+    return created;
+  });
+}
+function splitOrderAtomic(db: Db, orderId: number, itemQuantities?: Record<number, number>): number[] {
   const order = db.findById<Record<string, unknown>>('orders', orderId);
   if (!order) throw new Error('订单不存在');
   const items = db.all<Record<string, unknown>>('SELECT * FROM order_items WHERE order_id = ?', orderId);
@@ -216,7 +279,7 @@ export function splitOrder(db: Db, orderId: number, itemQuantities?: Record<numb
   const newOrder = (no: string, lines: Array<{ item: Record<string, unknown>; qty: number }>, notes: string) => {
     const row = db.insert<{ id: number }>('orders', {
       ...base,
-      order_no: no,
+      order_no: `${no}-${nextNo(db,'split_order','S',4)}`,
       qty: lines.reduce((a, l) => a + l.qty, 0),
       items_count: lines.length,
       subtotal: round2(lines.reduce((a, l) => a + l.qty * Number(l.item.price), 0)),
@@ -251,7 +314,7 @@ export function splitOrder(db: Db, orderId: number, itemQuantities?: Record<numb
     [...groups.entries()].slice(1).forEach(([key, lines], i) => {
       const id = newOrder(`${String(order.order_no)}-${i + 1}`, lines, `由 ${order.order_no} 拆分`);
       created.push(id);
-      for (const l of lines) db.run('UPDATE order_items SET order_id = ? WHERE id = ?', id, l.item.id);
+      for (const l of lines) db.delete('order_items', Number(l.item.id));
     });
     recalc();
     return created;
@@ -262,7 +325,7 @@ export function splitOrder(db: Db, orderId: number, itemQuantities?: Record<numb
     const it = items.find((i) => i.id === Number(itemId));
     if (!it || qty <= 0 || qty >= Number(it.qty)) continue;
     // SQLite evaluates SET expressions against the old row values
-    db.run('UPDATE order_items SET total = ROUND((qty - ?) * price, 2), tax = ROUND(tax * (qty - ?) / qty, 2), qty = qty - ? WHERE id = ?', qty, qty, qty, qty, it.id);
+    db.run('UPDATE order_items SET total = ROUND((qty - ?) * price, 2), tax = ROUND(tax * (qty - ?) / qty, 2), qty = qty - ? WHERE id = ?', qty, qty, qty, it.id);
     lines.push({ item: it, qty });
   }
   if (!lines.length) return [];

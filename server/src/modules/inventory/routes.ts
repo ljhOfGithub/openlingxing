@@ -397,6 +397,13 @@ const docBody = z.object({
 });
 
 function validateItems(db: AppEnv['Variables']['db'], doc: Record<string, unknown>, key: string): void {
+  const ids=itemsOf(doc).map(it=>it.sku_id);
+  if(!ids.length||new Set(ids).size!==ids.length) throw badRequest('商品明细不能为空或包含重复 SKU');
+  if(key==='transfer'){
+    if(doc.from_warehouse_id===doc.to_warehouse_id) throw badRequest('调出仓与调入仓不能相同');
+    warehouseOf(db,doc.from_warehouse_id as number);
+    warehouseOf(db,doc.to_warehouse_id as number);
+  } else warehouseOf(db,doc.warehouse_id as number);
   for (const it of itemsOf(doc)) {
     if (!db.findById('skus', it.sku_id)) throw badRequest(`SKU#${it.sku_id} 不存在`);
     if (key !== 'adjustment' && key !== 'stocktaking' && (!it.qty || it.qty <= 0)) throw badRequest('数量必须大于 0');
@@ -434,6 +441,7 @@ for (const [key, path] of [['stock-in', 'stock-in-orders'], ['stock-out', 'stock
     if (!doc) throw notFound('单据不存在');
     if (!['draft', 'rejected'].includes(String(doc.status))) throw badRequest('只有草稿 / 已驳回的单据可以修改');
     const body = await parseBody(c, docBody.partial());
+    validateItems(db,{...doc,...body},key);
     db.update(def.table, id, { ...body, status: 'draft' });
     return ok(c, db.get(`${DOC_SELECT[def.table]} WHERE d.id = ?`, id));
   });
@@ -498,12 +506,15 @@ routes.post('/transfer-orders/:id/ship', requirePerm('supply:stock_doc:write'), 
   validateItems(db, doc, 'transfer');
   const body = await parseBody(c, z.object({ tracking_no: z.string().optional() }).optional());
   const at = new Date().toISOString();
-  postMovements(db, itemsOf(doc).flatMap((it) => [
+  return db.tx(()=>{
+  const items=itemsOf(doc);
+  const costs=postMovements(db, items.flatMap((it) => [
     { sku_id: it.sku_id, warehouse_id: doc.from_warehouse_id as number, qty: -it.qty, type: 'transfer_out', ref_type: 'transfer_orders', ref_id: id, occurred_at: at, created_by: user.id, remark: `调拨单 ${doc.doc_no}` },
   ]));
-  for (const it of itemsOf(doc)) db.run('UPDATE stock SET in_transit = in_transit + ? WHERE sku_id = ? AND warehouse_id = ?', it.qty, it.sku_id, doc.to_warehouse_id);
-  db.update('transfer_orders', id, { status: 'in_transit', shipped_at: at, tracking_no: body?.tracking_no ?? null });
+  for (const it of items) db.run('INSERT INTO stock (sku_id,warehouse_id,in_transit) VALUES (?,?,?) ON CONFLICT(sku_id,warehouse_id) DO UPDATE SET in_transit=in_transit+excluded.in_transit',it.sku_id,doc.to_warehouse_id,it.qty);
+  db.update('transfer_orders', id, { status: 'in_transit', shipped_at: at, tracking_no: body?.tracking_no ?? null,items:items.map((it,i)=>({...it,unit_cost:costs[i]!.cost/it.qty,received_qty:0})) });
   return ok(c, { status: 'in_transit' });
+  });
 });
 
 /** 调拨签收：调入仓 transfer_in */
@@ -515,12 +526,23 @@ routes.post('/transfer-orders/:id/receive', requirePerm('supply:stock_doc:write'
   if (!doc) throw notFound('调拨单不存在');
   if (doc.status !== 'in_transit') throw badRequest('只有运输中的调拨单可以签收');
   const body = await parseBody(c, z.object({ received: z.array(z.object({ sku_id: z.number(), qty: z.number().positive() })).optional() }).optional());
-  const received = new Map((body?.received ?? itemsOf(doc).map((it) => ({ sku_id: it.sku_id, qty: it.qty }))).map((r) => [r.sku_id, r.qty]));
+  const items=itemsOf(doc) as Array<DocItem & {received_qty?:number}>;
+  const lines=body?.received ?? items.map(it=>({sku_id:it.sku_id,qty:it.qty-(it.received_qty??0)})).filter(it=>it.qty>0);
+  if(!lines.length || new Set(lines.map(it=>it.sku_id)).size!==lines.length) throw badRequest('收货明细不能为空或包含重复 SKU');
+  for(const line of lines){
+    const it=items.find(it=>it.sku_id===line.sku_id);
+    if(!it || line.qty>it.qty-(it.received_qty??0)) throw badRequest('收货明细含无关 SKU 或超过剩余在途数量');
+  }
+  const received = new Map(lines.map(r=>[r.sku_id,r.qty]));
   const at = new Date().toISOString();
-  postMovements(db, itemsOf(doc).map((it) => ({ sku_id: it.sku_id, warehouse_id: doc.to_warehouse_id as number, qty: received.get(it.sku_id) ?? 0, type: 'transfer_in', ref_type: 'transfer_orders', ref_id: id, unit_cost: it.unit_cost, occurred_at: at, created_by: user.id, remark: `调拨单 ${doc.doc_no}` })));
-  for (const it of itemsOf(doc)) db.run('UPDATE stock SET in_transit = MAX(0, in_transit - ?) WHERE sku_id = ? AND warehouse_id = ?', it.qty, it.sku_id, doc.to_warehouse_id);
-  db.update('transfer_orders', id, { status: 'received', received_at: at });
-  return ok(c, { status: 'received' });
+  return db.tx(()=>{
+  postMovements(db, items.filter(it=>received.has(it.sku_id)).map((it) => ({ sku_id: it.sku_id, warehouse_id: doc.to_warehouse_id as number, qty: received.get(it.sku_id)!, type: 'transfer_in', ref_type: 'transfer_orders', ref_id: id, unit_cost: it.unit_cost, occurred_at: at, created_by: user.id, remark: `调拨单 ${doc.doc_no}` })));
+  for (const line of lines) db.run('UPDATE stock SET in_transit = MAX(0, in_transit - ?) WHERE sku_id = ? AND warehouse_id = ?', line.qty, line.sku_id, doc.to_warehouse_id);
+  const updated=items.map(it=>({...it,received_qty:(it.received_qty??0)+(received.get(it.sku_id)??0)}));
+  const status=updated.every(it=>it.received_qty>=it.qty)?'received':'in_transit';
+  db.update('transfer_orders', id, { status, received_at: status==='received'?at:null,items:updated });
+  return ok(c, { status });
+  });
 });
 
 // ── stocktaking ──────────────────────────────────────────────────────────
@@ -559,7 +581,7 @@ routes.post('/stocktaking-orders', requirePerm('supply:stock_doc:write'), async 
     ? body.sku_ids.flatMap((id) => db.get<StockLine>('SELECT sku_id, available, locked, damaged FROM stock WHERE sku_id = ? AND warehouse_id = ?', id, body.warehouse_id) ?? [])
     : db.all<StockLine>('SELECT sku_id, available, locked, damaged FROM stock WHERE warehouse_id = ? AND available + locked + damaged > 0', body.warehouse_id);
   if (!stocks.length) throw badRequest('该仓库没有可盘点的库存');
-  const items = stocks.map((s) => ({ sku_id: s.sku_id, system_qty: s.available + s.locked + s.damaged, counted_qty: null }));
+  const items = stocks.map((s) => ({ sku_id: s.sku_id, system_qty: s.available + s.locked + s.damaged, counted_qty: null, snapshot_movement_id: db.get<{id:number}>('SELECT COALESCE(MAX(id),0) AS id FROM stock_movements WHERE sku_id = ? AND warehouse_id = ?',s.sku_id,body.warehouse_id)!.id }));
   const row = db.insert<{ id: number }>('stocktaking_orders', { doc_no: nextNo(db, 'stocktaking', 'PD'), warehouse_id: body.warehouse_id, status: 'pending', items, notes: body.notes ?? null, total_items: items.length });
   return ok(c, takeOut(db, db.get<Record<string, unknown>>(`${STOCKTAKE_SELECT} WHERE t.id = ?`, row.id)!), 201);
 });
@@ -569,8 +591,10 @@ routes.put('/stocktaking-orders/:id', requirePerm('supply:stock_doc:write'), asy
   const id = idParam(c);
   const doc = db.findById<Record<string, unknown>>('stocktaking_orders', id);
   if (!doc) throw notFound('盘点单不存在');
-  if (String(doc.status) === 'completed') throw badRequest('已完成的盘点单不能修改');
+  if (!['pending','counting'].includes(String(doc.status))) throw badRequest('已完成或已取消的盘点单不能修改');
   const body = await parseBody(c, z.object({ counted: z.array(z.object({ sku_id: z.number(), counted_qty: z.number().min(0) })), notes: z.string().optional() }));
+  const known = new Set(itemsOf(doc).map(it => it.sku_id));
+  if (new Set(body.counted.map(it => it.sku_id)).size !== body.counted.length || body.counted.some(it=>!known.has(it.sku_id))) throw badRequest('盘点商品重复或不属于该盘点单');
   const counted = new Map(body.counted.map((x) => [x.sku_id, x.counted_qty]));
   const items = itemsOf(doc).map((it) => ({ ...it, counted_qty: counted.has(it.sku_id) ? counted.get(it.sku_id)! : it.counted_qty }));
   const diffs = items.filter((it) => it.counted_qty !== null && it.counted_qty !== it.system_qty);
@@ -588,10 +612,17 @@ routes.post('/stocktaking-orders/:id/complete', requirePerm('supply:stock_doc:wr
   if (!['pending', 'counting'].includes(String(doc.status))) throw badRequest('该盘点单已完成或已取消');
   const items = itemsOf(doc);
   if (items.some((it) => it.counted_qty === null || it.counted_qty === undefined)) throw badRequest('仍有商品未录入实盘数量');
-  const at = new Date().toISOString();
-  postMovements(db, items.filter((it) => (it.counted_qty as number) !== it.system_qty).map((it) => ({ sku_id: it.sku_id, warehouse_id: doc.warehouse_id as number, qty: (it.counted_qty as number) - (it.system_qty as number), type: (it.counted_qty as number) > (it.system_qty as number) ? 'count_gain' : 'count_loss', ref_type: 'stocktaking_orders', ref_id: id, occurred_at: at, created_by: user.id, remark: `盘点单 ${doc.doc_no}：系统 ${it.system_qty} 实盘 ${it.counted_qty}` })));
-  db.update('stocktaking_orders', id, { status: 'completed', completed_at: at });
-  return ok(c, takeOut(db, db.get<Record<string, unknown>>(`${STOCKTAKE_SELECT} WHERE t.id = ?`, id)!));
+  return db.tx(() => {
+    for (const it of items) {
+      const current = getStock(db,it.sku_id,doc.warehouse_id as number);
+      const latest = db.get<{id:number}>('SELECT COALESCE(MAX(id),0) AS id FROM stock_movements WHERE sku_id = ? AND warehouse_id = ?',it.sku_id,doc.warehouse_id)!.id;
+      if (current.available+current.locked+current.damaged !== it.system_qty || (it.snapshot_movement_id !== undefined && it.snapshot_movement_id !== latest)) throw badRequest('盘点快照后库存已有移动，请取消此单并重新盘点');
+    }
+    const at = new Date().toISOString();
+    postMovements(db, items.filter((it) => (it.counted_qty as number) !== it.system_qty).map((it) => ({ sku_id: it.sku_id, warehouse_id: doc.warehouse_id as number, qty: (it.counted_qty as number) - (it.system_qty as number), type: (it.counted_qty as number) > (it.system_qty as number) ? 'count_gain' : 'count_loss', ref_type: 'stocktaking_orders', ref_id: id, occurred_at: at, created_by: user.id, remark: `盘点单 ${doc.doc_no}：系统 ${it.system_qty} 实盘 ${it.counted_qty}` })));
+    db.update('stocktaking_orders', id, { status: 'completed', completed_at: at });
+    return ok(c, takeOut(db, db.get<Record<string, unknown>>(`${STOCKTAKE_SELECT} WHERE t.id = ?`, id)!));
+  });
 });
 
 routes.post('/stocktaking-orders/:id/cancel', requirePerm('supply:stock_doc:write'), (c) => {
@@ -638,8 +669,8 @@ routes.post('/quality-checks', requirePerm('supply:stock_doc:write'), async (c) 
   if (s.available < body.qty) throw badRequest(`可用库存不足（可用 ${s.available}）`);
   const at = new Date().toISOString();
   db.tx(() => {
-    postMovement(db, { sku_id: body.sku_id, warehouse_id: body.warehouse_id, qty: -body.qty, type: 'other_out', ref_type: 'quality_check', ref_id: 0, occurred_at: at, created_by: user.id, remark: '待检' });
-    postMovement(db, { sku_id: body.sku_id, warehouse_id: body.warehouse_id, qty: body.qty, type: 'other_in', bucket: 'locked', ref_type: 'quality_check', ref_id: 0, occurred_at: at, created_by: user.id, remark: '待检' });
+    const issued=postMovement(db, { sku_id: body.sku_id, warehouse_id: body.warehouse_id, qty: -body.qty, type: 'other_out', ref_type: 'quality_check', ref_id: 0, occurred_at: at, created_by: user.id, remark: '待检' });
+    postMovement(db, { sku_id: body.sku_id, warehouse_id: body.warehouse_id, qty: body.qty,unit_cost:issued.cost/body.qty, type: 'other_in', bucket: 'locked', ref_type: 'quality_check', ref_id: 0, occurred_at: at, created_by: user.id, remark: '待检' });
   });
   const row = db.insert<{ id: number }>('quality_checks', { ...body, qc_no: nextNo(db, 'quality_check', 'QC'), status: 'pending', source_type: body.source_type ?? null, source_id: body.source_id ?? null, notes: body.notes ?? null });
   return ok(c, db.get(`${QC_SELECT} WHERE q.id = ?`, row.id), 201);
@@ -658,9 +689,14 @@ routes.post('/quality-checks/:id/finish', requirePerm('supply:stock_doc:write'),
   if (passed < 0) throw badRequest('不合格数量不能大于送检数量');
   const at = new Date().toISOString();
   db.tx(() => {
-    postMovement(db, { sku_id: qc.sku_id as number, warehouse_id: qc.warehouse_id as number, qty: -Number(qc.qty), type: 'other_out', bucket: 'locked', ref_type: 'quality_check', ref_id: id, occurred_at: at, created_by: user.id, remark: '质检完成' });
-    if (passed > 0) postMovement(db, { sku_id: qc.sku_id as number, warehouse_id: qc.warehouse_id as number, qty: passed, type: 'other_in', ref_type: 'quality_check', ref_id: id, occurred_at: at, created_by: user.id, remark: '质检合格' });
-    if (body.failed_qty > 0) postMovement(db, { sku_id: qc.sku_id as number, warehouse_id: qc.warehouse_id as number, qty: body.failed_qty, type: 'damage_in', bucket: 'damaged', ref_type: 'quality_check', ref_id: id, occurred_at: at, created_by: user.id, remark: '质检不合格' });
+    const issued=postMovement(db, { sku_id: qc.sku_id as number, warehouse_id: qc.warehouse_id as number, qty: -Number(qc.qty), type: 'other_out', bucket: 'locked', ref_type: 'quality_check', ref_id: id, occurred_at: at, created_by: user.id, remark: '质检完成' });
+    if (passed > 0) postMovement(db, { sku_id: qc.sku_id as number, warehouse_id: qc.warehouse_id as number, qty: passed,unit_cost:issued.cost/Number(qc.qty), type: 'other_in', ref_type: 'quality_check', ref_id: id, occurred_at: at, created_by: user.id, remark: '质检合格' });
+    if (body.failed_qty > 0) postMovement(db, { sku_id: qc.sku_id as number, warehouse_id: qc.warehouse_id as number, qty: body.failed_qty,unit_cost:issued.cost/Number(qc.qty), type: 'damage_in', bucket: 'damaged', ref_type: 'quality_check', ref_id: id, occurred_at: at, created_by: user.id, remark: '质检不合格' });
+    if(qc.source_type==='purchase_order_item'&&qc.source_id){
+      const item=db.findById<{received_qty:number;qualified_qty:number;defective_qty:number}>('purchase_order_items',qc.source_id as number);
+      if(!item || item.qualified_qty+item.defective_qty+Number(qc.qty)>item.received_qty) throw badRequest('采购明细待检数量与质检单不一致');
+      db.run('UPDATE purchase_order_items SET qualified_qty=qualified_qty+?,defective_qty=defective_qty+? WHERE id=?',passed,body.failed_qty,qc.source_id);
+    }
   });
   db.update('quality_checks', id, { status: body.failed_qty > 0 ? (passed === 0 ? 'failed' : 'partial') : 'passed', passed_qty: passed, failed_qty: body.failed_qty, inspected_at: at, inspector_id: user.id, notes: body.notes ?? qc.notes });
   return ok(c, db.get(`${QC_SELECT} WHERE q.id = ?`, id));
@@ -676,9 +712,17 @@ routes.post('/receive/scan', requirePerm('supply:stock_doc:write'), async (c) =>
   const sku = db.get<{ id: number; sku: string; name: string; unit_cost: number }>('SELECT id, sku, name, unit_cost FROM skus WHERE sku = ? OR barcode = ?', body.code.trim(), body.code.trim()) ?? db.get<{ id: number; sku: string; name: string; unit_cost: number }>('SELECT k.id, k.sku, k.name, k.unit_cost FROM listings l JOIN skus k ON k.id = l.sku_id WHERE l.msku = ? LIMIT 1', body.code.trim());
   if (!sku) throw badRequest(`未找到编码为 ${body.code} 的 SKU`);
   warehouseOf(db, body.warehouse_id);
-  const cost = body.unit_cost ?? sku.unit_cost;
+  let cost = body.unit_cost ?? sku.unit_cost;
   const res = db.tx(() => {
+    if(body.po_item_id){
+      const item=db.get<{sku_id:number;qty:number;price:number;received_qty:number;warehouse_id:number;status:string}>('SELECT i.sku_id,i.qty,i.price,i.received_qty,p.warehouse_id,p.status FROM purchase_order_items i JOIN purchase_orders p ON p.id=i.po_id WHERE i.id=?',body.po_item_id);
+      if(!item || item.sku_id!==sku.id || item.warehouse_id!==body.warehouse_id) throw badRequest('扫码商品或收货仓与采购明细不一致');
+      if(!['approved','partially_received'].includes(item.status)) throw badRequest('采购单尚未审批通过或已结束');
+      if(body.qty>item.qty-item.received_qty) throw badRequest('扫码收货数量超过采购明细未收数量');
+      cost=body.unit_cost??item.price;
+    }
     const lot = postMovement(db, { sku_id: sku.id, warehouse_id: body.warehouse_id, qty: body.qty, type: 'purchase_in', ref_type: 'scan_receive', ref_id: body.po_item_id ?? null, unit_cost: cost, bucket: body.quality === 'pending' ? 'locked' : body.quality === 'failed' ? 'damaged' : 'available', created_by: user.id, remark: `扫码收货 ${body.code}` });
+    if(body.quality==='pending') db.insert('quality_checks',{qc_no:nextNo(db,'quality_check','QC'),warehouse_id:body.warehouse_id,sku_id:sku.id,qty:body.qty,status:'pending',source_type:body.po_item_id?'purchase_order_item':'scan_receive',source_id:body.po_item_id??null,notes:`扫码收货 ${body.code} 待检`});
     if (body.po_item_id && db.has('purchase_order_items')) {
       const item = db.get<{ id: number; po_id: number; qty: number; received_qty: number; sku_id: number }>('SELECT * FROM purchase_order_items WHERE id = ?', body.po_item_id);
       if (item) {

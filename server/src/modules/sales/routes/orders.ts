@@ -10,6 +10,9 @@ import { parseCsvRecords } from '../../../../../shared/utils.ts';
 import { parseXlsx } from '../../../lib/xlsx.ts';
 import { nextNo } from '../../../db/seed.ts';
 import { applyRules, mergeOrders, splitOrder } from '../rules.ts';
+import { appendStoreScope, scopeRuleConditions } from '../access.ts';
+import { allowedStores } from '../../../lib/resource.ts';
+import { postOrderShipment } from '../fulfillment.ts';
 
 export const ordersRouter = new Hono<AppEnv>();
 
@@ -45,6 +48,7 @@ function orderWhere(c: AppContext): { sql: string; params: unknown[] } {
   const q = parseQuery(c, orderQuery);
   const parts: string[] = [];
   const params: unknown[] = [];
+  appendStoreScope(c, 'o.store_id', parts, params);
   if (q.keyword) parts.push('(o.order_no LIKE ? OR o.buyer_name LIKE ? OR o.buyer_email LIKE ? OR o.tracking_no LIKE ? OR EXISTS (SELECT 1 FROM order_items oi WHERE oi.order_id = o.id AND (oi.msku LIKE ? OR oi.asin LIKE ?)))'), params.push(`%${q.keyword}%`, `%${q.keyword}%`, `%${q.keyword}%`, `%${q.keyword}%`, `%${q.keyword}%`, `%${q.keyword}%`);
   if (q.store_id) parts.push('o.store_id = ?'), params.push(q.store_id);
   if (q.platform) parts.push('o.platform = ?'), params.push(q.platform);
@@ -78,8 +82,8 @@ function attachItems(db: AppEnv['Variables']['db'], orders: Array<Record<string,
 
 export const FBM_PIPELINE = ['unpaid', 'pending', 'awaiting_shipment', 'awaiting_logistics', 'awaiting_label', 'shipping'] as const;
 
-export function fbmSummary(db: AppEnv['Variables']['db'], storeId?: number) {
-  const rows = db.all<{ status: string; n: number; total: number }>(`SELECT o.status, COUNT(*) n, SUM(o.total) total FROM orders o WHERE o.fulfillment IN ('FBM','SEMI') AND o.status IN (${FBM_PIPELINE.map(() => '?').join(',')}) ${storeId ? 'AND o.store_id = ?' : ''} GROUP BY o.status`, ...FBM_PIPELINE, ...(storeId ? [storeId] : []));
+export function fbmSummary(db: AppEnv['Variables']['db'], storeId?: number, storeIds?: number[] | null) {
+  const rows = db.all<{ status: string; n: number; total: number }>(`SELECT o.status, COUNT(*) n, SUM(o.total) total FROM orders o WHERE o.fulfillment IN ('FBM','SEMI') AND o.status IN (${FBM_PIPELINE.map(() => '?').join(',')}) ${storeId ? 'AND o.store_id = ?' : ''} ${storeIds ? `AND o.store_id IN (${storeIds.map(() => '?').join(',') || 'NULL'})` : ''} GROUP BY o.status`, ...FBM_PIPELINE, ...(storeId ? [storeId] : []), ...(storeIds ?? []));
   const summary = Object.fromEntries(rows.map((r) => [r.status, { count: r.n, total: r.total }]));
   return { ...summary, total: rows.reduce((a, r) => a + r.n, 0) };
 }
@@ -101,12 +105,12 @@ ordersRouter.get('/orders', requirePerm('ops:order:read'), (c) => {
   const total = db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM orders o JOIN stores st ON st.id = o.store_id${where.sql}`, ...where.params)!.n;
   const items = attachItems(db, db.all(`${ORDER_SELECT}${where.sql} ORDER BY ${order.length ? order.join(', ') : 'o.purchase_at DESC, o.id DESC'} LIMIT ? OFFSET ?`, ...where.params, pageSize, (page - 1) * pageSize));
   const summary = db.get<{ n: number; total: number; qty: number; cancelled: number; exceptions: number }>(`SELECT COUNT(*) n, SUM(o.total) total, SUM(o.qty) qty, SUM(CASE WHEN o.status IN ('cancelled','canceled') THEN 1 ELSE 0 END) cancelled, SUM(CASE WHEN o.exception IS NOT NULL THEN 1 ELSE 0 END) exceptions FROM orders o JOIN stores st ON st.id = o.store_id${where.sql}`, ...where.params);
-  return paged(c, { items, total, page, pageSize }, { summary: { count: summary?.n ?? 0, amount: summary?.total ?? 0, qty: summary?.qty ?? 0, cancelled: summary?.cancelled ?? 0, exceptions: summary?.exceptions ?? 0 }, fbm: fbmSummary(db) });
+  return paged(c, { items, total, page, pageSize }, { summary: { count: summary?.n ?? 0, amount: summary?.total ?? 0, qty: summary?.qty ?? 0, cancelled: summary?.cancelled ?? 0, exceptions: summary?.exceptions ?? 0 }, fbm: fbmSummary(db, Number(c.req.query('store_id')) || undefined, allowedStores(c)) });
 });
 
 ordersRouter.get('/orders/fbm-summary', requirePerm('ops:fbm_order:read'), (c) => {
   const q = parseQuery(c, z.object({ store_id: z.coerce.number().optional() }));
-  return ok(c, fbmSummary(c.get('db'), q.store_id));
+  return ok(c, fbmSummary(c.get('db'), q.store_id, allowedStores(c)));
 });
 
 ordersRouter.get('/orders/:id', requirePerm('ops:order:read'), (c) => {
@@ -121,7 +125,7 @@ ordersRouter.get('/orders/:id', requirePerm('ops:order:read'), (c) => {
   return ok(c, { ...order, customer: customer ? { ...customer, tags: maybeJson(customer.tags, []) } : null, customer_orders: siblings, tags: maybeJson(row.tag_ids, []).map((t: number) => db.get('SELECT id, name, color FROM tags WHERE id = ?', t)), history });
 });
 
-const itemInput = z.object({ sku_id: z.number(), qty: z.number().int().positive(), price: z.number().positive() });
+const itemInput = z.object({ sku_id: z.number(), listing_id: z.number().int().positive().optional(), qty: z.number().int().positive(), price: z.number().positive() });
 
 /** 创建手工自发货订单 (e.g. phone / offline orders, or the import fallback). */
 ordersRouter.post('/orders', requirePerm('ops:fbm_order:write'), async (c) => {
@@ -133,7 +137,7 @@ ordersRouter.post('/orders', requirePerm('ops:fbm_order:write'), async (c) => {
       platform: z.string().default('manual'),
       customer: z.object({ name: z.string().min(1), email: z.string().optional(), country: z.string().default('US'), state: z.string().optional(), city: z.string().optional(), address: z.string().optional(), zip: z.string().optional() }),
       items: z.array(itemInput).min(1),
-      shipping: z.number().default(0),
+      shipping: z.number().min(0).default(0),
       ship_service_level: z.string().default('Standard'),
       warehouse_id: z.number().nullable().optional(),
       notes: z.string().optional(),
@@ -149,9 +153,12 @@ ordersRouter.post('/orders', requirePerm('ops:fbm_order:write'), async (c) => {
   const lines = body.items.map((it) => {
     const sku = db.findById<{ sku: string; name: string; unit_cost: number; first_leg_cost: number }>('skus', it.sku_id);
     if (!sku) throw badRequest(`SKU ${it.sku_id} 不存在`);
+    const candidates = it.listing_id ? [] : db.find<any>('listings',{where:{store_id:body.store_id,sku_id:it.sku_id},limit:2});
+    const listing = it.listing_id ? db.findById<any>('listings',it.listing_id) : candidates.length === 1 ? candidates[0] : undefined;
+    if (it.listing_id && (!listing || listing.store_id !== body.store_id || listing.sku_id !== it.sku_id)) throw badRequest('Listing 必须属于订单店铺且匹配所选 SKU');
     subtotal += it.price * it.qty;
     qty += it.qty;
-    return { sku_id: it.sku_id, msku: sku.sku, title: sku.name, qty: it.qty, price: it.price, total: it.price * it.qty, unit_cost_cny: sku.unit_cost, first_leg_cny: sku.first_leg_cost };
+    return { sku_id: it.sku_id, listing_id: listing?.id ?? null, asin: listing?.asin ?? null, msku: listing?.msku ?? sku.sku, title: listing?.title ?? sku.name, qty: it.qty, price: it.price, total: it.price * it.qty, unit_cost_cny: sku.unit_cost, first_leg_cny: sku.first_leg_cost };
   });
   const customer = db.insert<{ id: number }>('customers', { store_id: body.store_id, buyer_id: `M${now.getTime()}`, name: body.customer.name, email: body.customer.email ?? null, country: body.customer.country, state: body.customer.state ?? null, city: body.customer.city ?? null, orders_count: 1, total_spent: subtotal + body.shipping, first_order_at: now.toISOString(), last_order_at: now.toISOString(), tags: [], is_business: false });
   const order = db.insert<{ id: number }>('orders', {
@@ -186,7 +193,7 @@ ordersRouter.post('/orders', requirePerm('ops:fbm_order:write'), async (c) => {
     notes: body.notes ?? null,
     last_update: now.toISOString(),
   });
-  for (const l of lines) db.insert('order_items', { order_id: order.id, store_id: body.store_id, sku_id: l.sku_id, msku: l.msku, title: l.title, qty: l.qty, price: l.price, total: l.total, unit_cost_cny: l.unit_cost_cny, first_leg_cny: l.first_leg_cny, commission: 0, fba_fee: 0 });
+  for (const l of lines) db.insert('order_items', { order_id: order.id, store_id: body.store_id, sku_id: l.sku_id, listing_id:l.listing_id, asin:l.asin, msku: l.msku, title: l.title, qty: l.qty, price: l.price, total: l.total, unit_cost_cny: l.unit_cost_cny, first_leg_cny: l.first_leg_cny, commission: 0, fba_fee: 0 });
   return ok(c, db.get(`${ORDER_SELECT} WHERE o.id = ?`, order.id), 201);
 });
 
@@ -219,8 +226,12 @@ ordersRouter.post('/orders/:id/ship', requirePerm('ops:fbm_order:write'), async 
   if (['shipped', 'delivered', 'cancelled', 'canceled'].includes(o.status)) throw badRequest(`订单当前状态为 ${o.status}，不能标发`);
   const body = await parseBody(c, z.object({ tracking_no: z.string().optional(), carrier: z.string().optional(), shipping_method: z.string().optional() }).optional());
   const tracking = body?.tracking_no ?? `LG${String(Math.floor(Math.random() * 900000000 + 100000000))}`;
-  db.update('orders', id, { status: 'shipped', platform_status: 'shipped', tracking_no: tracking, carrier: body?.carrier ?? '云途', shipping_method: body?.shipping_method ?? null, logistics_order_no: tracking, label_printed: 1, shipped_at: new Date().toISOString(), exception: null, last_update: new Date().toISOString() });
-  return ok(c, db.get(`${ORDER_SELECT} WHERE o.id = ?`, id));
+  const inventory = db.tx(() => {
+    const result = postOrderShipment(db,id,c.get('user').id);
+    db.update('orders', id, { status: 'shipped', platform_status: 'shipped', tracking_no: tracking, carrier: body?.carrier ?? '云途', shipping_method: body?.shipping_method ?? null, logistics_order_no: tracking, label_printed: 1, shipped_at: new Date().toISOString(), exception: null, last_update: new Date().toISOString() });
+    return result;
+  });
+  return ok(c, {...db.get(`${ORDER_SELECT} WHERE o.id = ?`, id),inventory});
 });
 
 ordersRouter.post('/orders/:id/print-label', requirePerm('ops:fbm_order:write'), (c) => {
@@ -239,6 +250,7 @@ ordersRouter.post('/orders/:id/logistics', requirePerm('ops:fbm_order:write'), a
   const id = idParam(c);
   const o = db.findById<{ status: string; exception: string | null }>('orders', id);
   if (!o) throw notFound('订单不存在');
+  if (['shipped','delivered','cancelled','canceled'].includes(o.status)) throw badRequest('已发货或已取消订单不能重新物流下单');
   const body = await parseBody(c, z.object({ shipping_method: z.string().optional() }).optional());
   const method = body?.shipping_method ?? (db.has('shipping_channels') ? db.get<{ name: string }>("SELECT name FROM shipping_channels WHERE status = 'active' ORDER BY id LIMIT 1")?.name : undefined) ?? '云途经济小包';
   db.update('orders', id, { shipping_method: method, logistics_order_no: `LG${String(Math.floor(Math.random() * 900000000 + 100000000))}`, status: 'awaiting_label', platform_status: 'awaiting_label', exception: null, rule_applied: 'manual', last_update: new Date().toISOString() });
@@ -308,10 +320,14 @@ ordersRouter.post('/orders/import', requirePerm('ops:fbm_order:write'), async (c
       const sku = skuCode ? db.get<{ id: number; name: string; unit_cost: number; first_leg_cny: number }>('SELECT id, name, unit_cost, first_leg_cost AS first_leg_cny FROM skus WHERE sku = ?', skuCode) : null;
       const buyer = pickCol('buyer_name', '买家');
       if (!sku || !buyer) return errors.push(`第 ${line} 行：MSKU 或买家缺失`);
+      if (!Number.isInteger(qty) || qty <= 0 || !Number.isFinite(price) || price <= 0) return errors.push(`第 ${line} 行：数量必须为正整数，单价必须大于0`);
       const external = pickCol('order_no', '订单号') || `IMP-${Date.now()}-${i}`;
       if (db.get('SELECT 1 FROM orders WHERE order_no = ?', external)) return errors.push(`第 ${line} 行：订单号 ${external} 已存在`);
       const date = pickCol('purchase_date', '下单日期') || new Date().toISOString().slice(0, 10);
-      const order = db.insert<{ id: number }>('orders', { store_id: storeId, platform: store ? 'import' : 'manual', order_no: external, purchase_at: `${date}T00:00:00Z`, purchase_date: date, status: 'awaiting_shipment', fulfillment: 'FBM', buyer_name: buyer, buyer_email: pickCol('email', '邮箱') || null, country: pickCol('country', '国家') || 'US', state: pickCol('state', '州') || null, city: pickCol('city', '城市') || null, address: pickCol('address', '地址') || null, zip: pickCol('zip', '邮编') || null, currency: store.currency, exchange_rate: 1, items_count: 1, qty, subtotal: price * qty, shipping: 0, tax: 0, discount: 0, total: price * qty, platform_status: 'awaiting_shipment', last_update: new Date().toISOString() });
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(Date.parse(date)) || new Date(date).toISOString().slice(0,10)!==date) return errors.push(`第 ${line} 行：下单日期不正确`);
+      const rate = db.findOne<any>('exchange_rates',{currency:store.currency})?.rate;
+      if (!Number.isFinite(rate) || rate<=0) return errors.push(`第 ${line} 行：店铺币种没有有效汇率`);
+      const order = db.insert<{ id: number }>('orders', { store_id: storeId, platform: store ? 'import' : 'manual', order_no: external, purchase_at: `${date}T00:00:00Z`, purchase_date: date, status: 'awaiting_shipment', fulfillment: 'FBM', buyer_name: buyer, buyer_email: pickCol('email', '邮箱') || null, country: pickCol('country', '国家') || 'US', state: pickCol('state', '州') || null, city: pickCol('city', '城市') || null, address: pickCol('address', '地址') || null, zip: pickCol('zip', '邮编') || null, currency: store.currency, exchange_rate: rate, items_count: 1, qty, subtotal: price * qty, shipping: 0, tax: 0, discount: 0, total: price * qty, platform_status: 'awaiting_shipment', last_update: new Date().toISOString() });
       db.insert('order_items', { order_id: order.id, store_id: storeId, sku_id: sku.id, msku: skuCode, title: sku.name, qty, price, total: price * qty, unit_cost_cny: sku.unit_cost, first_leg_cny: sku.first_leg_cny, commission: 0, fba_fee: 0 });
       success++;
     });
@@ -337,9 +353,15 @@ const ruleBody = z.object({
   platform: z.string().nullable().optional(),
 });
 
-ordersRouter.post('/rules', requirePerm('ops:order_rule:write'), async (c) => ok(c, c.get('db').insert('order_rules', { ...(await parseBody(c, ruleBody)), enabled: true }), 201));
+ordersRouter.post('/rules', requirePerm('ops:order_rule:write'), async (c) => {
+  const body = await parseBody(c,ruleBody);
+  return ok(c,c.get('db').insert('order_rules',{...body,conditions:scopeRuleConditions(c,body.conditions),enabled:body.enabled ?? true}),201);
+});
 
-ordersRouter.put('/rules/:id', requirePerm('ops:order_rule:write'), async (c) => ok(c, c.get('db').update('order_rules', idParam(c), await parseBody(c, ruleBody.partial()))));
+ordersRouter.put('/rules/:id', requirePerm('ops:order_rule:write'), async (c) => {
+  const body = await parseBody(c,ruleBody.partial());
+  return ok(c,c.get('db').update('order_rules',idParam(c),{...body,...(body.conditions ? {conditions:scopeRuleConditions(c,body.conditions)} : {})}));
+});
 
 ordersRouter.delete('/rules/:id', requirePerm('ops:order_rule:write'), (c) => {
   c.get('db').delete('order_rules', idParam(c));
@@ -348,7 +370,7 @@ ordersRouter.delete('/rules/:id', requirePerm('ops:order_rule:write'), (c) => {
 
 ordersRouter.post('/rules/apply', requirePerm('ops:order_rule:write'), async (c) => {
   const body = await parseBody(c, z.object({ order_ids: z.array(z.number()).optional(), rule_ids: z.array(z.number()).optional() }).optional());
-  const result = applyRules(c.get('db'), { orderIds: body?.order_ids, ruleIds: body?.rule_ids });
+  const result = applyRules(c.get('db'), { orderIds: body?.order_ids, ruleIds: body?.rule_ids, storeIds: allowedStores(c) ?? undefined });
   return ok(c, result);
 });
 
@@ -356,7 +378,7 @@ ordersRouter.post('/rules/:id/test', requirePerm('ops:order_rule:read'), (c) => 
   const db = c.get('db');
   const rule = db.findById<{ id: number; conditions: unknown }>('order_rules', idParam(c));
   if (!rule) throw notFound('规则不存在');
-  const result = applyRules(db, { ruleIds: [rule.id] });
+  const result = applyRules(db, { ruleIds: [rule.id], storeIds: allowedStores(c) ?? undefined, dryRun: true });
   return ok(c, result);
 });
 
@@ -367,6 +389,11 @@ ordersRouter.get('/waves', requirePerm('supply:wave:read'), (c) => {
   const { page, pageSize, sort } = listQuery(c, { sort: ['-id'] });
   const q = parseQuery(c, z.object({ status: z.string().optional(), warehouse_id: z.coerce.number().optional() }));
   const where: CondList = [];
+  const storeIds = allowedStores(c);
+  if (storeIds) {
+    const visible = db.all<{id:number}>(`SELECT w.id FROM waves w WHERE EXISTS(SELECT 1 FROM orders o WHERE o.wave_id=w.id) AND NOT EXISTS(SELECT 1 FROM orders o WHERE o.wave_id=w.id AND o.store_id NOT IN (${storeIds.map(() => '?').join(',') || 'NULL'}))`, ...storeIds).map((r) => r.id);
+    where.push({field:'id',op:'in',value:visible});
+  }
   if (q.status) where.push({ field: 'status', value: q.status });
   if (q.warehouse_id) where.push({ field: 'warehouse_id', value: q.warehouse_id });
   const result = db.paginate('waves', page, pageSize, { where, orderBy: sort });
@@ -412,11 +439,15 @@ ordersRouter.put('/waves/:id/status', requirePerm('supply:wave:write'), async (c
   if (!wave) throw notFound('波次不存在');
   const body = await parseBody(c, z.object({ status: z.string(), picker_id: z.number().nullable().optional() }));
   if (!WAVE_FLOW[wave.status]?.includes(body.status)) throw badRequest(`波次不能从 ${wave.status} 变为 ${body.status}`);
+  return ok(c, db.tx(() => {
   const patch: Record<string, unknown> = { status: body.status };
   if (body.status === 'picking') patch.picked_at = new Date().toISOString();
   if (body.status === 'shipped') {
     const orders = db.all<{ id: number }>('SELECT id FROM orders WHERE wave_id = ?', id);
     for (const o of orders) {
+      const row = db.findById<any>('orders',o.id)!;
+      if (['shipped','delivered','cancelled','canceled'].includes(row.status)) throw badRequest('波次包含已处理订单，请先核对波次');
+      postOrderShipment(db,o.id,c.get('user').id);
       const tracking = `LG${String(Math.floor(Math.random() * 900000000 + 100000000))}`;
       db.update('orders', o.id, { status: 'shipped', platform_status: 'shipped', tracking_no: tracking, logistics_order_no: tracking, carrier: '云途', label_printed: 1, shipped_at: new Date().toISOString() });
     }
@@ -424,7 +455,8 @@ ordersRouter.put('/waves/:id/status', requirePerm('supply:wave:write'), async (c
   if (body.status === 'cancelled') db.run("UPDATE orders SET wave_id = NULL, status = 'awaiting_shipment' WHERE wave_id = ?", id);
   if (body.picker_id !== undefined) patch.picker_id = body.picker_id;
   db.update('waves', id, patch);
-  return ok(c, db.findById('waves', id));
+  return db.findById('waves', id);
+  }));
 });
 
 ordersRouter.delete('/waves/:id', requirePerm('supply:wave:write'), (c) => {

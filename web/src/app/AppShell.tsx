@@ -22,6 +22,7 @@ import { useAuthStore, useUiStore } from '../stores/auth.ts';
 import { api } from '../api/client.ts';
 import { useGet } from '../api/hooks.ts';
 import { StoreSelect } from '../components/StoreSelect.tsx';
+import { DemoBanner } from '../demo/DemoBanner.tsx';
 
 const { Sider, Header, Content } = Layout;
 
@@ -247,7 +248,7 @@ export function AppShell() {
   const sider = (
     <Sider width={232} collapsedWidth={56} collapsed={collapsed && !isMobile} trigger={null} className="app-sider" collapsible>
       <div className="brand" onClick={() => navigate('/')} style={{ cursor: 'pointer' }}>
-        <img src="/favicon.svg" alt="" width={28} height={28} />
+        <img src={`${import.meta.env.BASE_URL}favicon.svg`} alt="" width={28} height={28} />
         {(!collapsed || isMobile) && (
           <div className="brand-text">
             <strong>openlingxing</strong>
@@ -284,6 +285,7 @@ export function AppShell() {
           </div>
         </Header>
         <Content className="app-content">
+          <DemoBanner />
           <Outlet />
         </Content>
         {isMobile && (

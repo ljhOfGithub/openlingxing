@@ -15,6 +15,7 @@ import {
   allowedStores,
 } from '../../lib/resource.ts';
 import { postMovement } from '../inventory/stock.ts';
+import { buildPublishDrafts } from './drafts.ts';
 const routes = new Hono<AppEnv>();
 routes.get('/connectors', requirePerm('platform:store:read'), (c) =>
   ok(c, [
@@ -98,32 +99,7 @@ routes.post(
     checkStore(c, r.store_id);
     if (r.status === 'local_created')
       throw badRequest('该任务已创建本地 Listing');
-    const template = requireRow(db, 'publish_templates', r.template_id);
-    const store = requireRow(db, 'stores', r.store_id);
-    const drafts = r.sku_ids.map((id: number) => {
-      const sku = requireRow(db, 'skus', id);
-      return {
-        sku_id: id,
-        store_id: store.id,
-        msku: `${store.code}-${sku.sku}`,
-        asin: `LOCAL${String(id).padStart(5, '0')}`,
-        title: `${sku.name}${template.title_suffix ?? ''}`,
-        price:
-          Math.round(
-            ((sku.unit_cost * 2 * template.price_multiplier) /
-              Math.max(
-                1,
-                db.findOne<any>('exchange_rates', { currency: store.currency })
-                  ?.rate ?? 1,
-              )) *
-              100,
-          ) / 100,
-        currency: template.currency ?? store.currency,
-        fulfillment: 'FBM',
-        status: 'draft',
-        notes: template.description ?? '本地刊登草稿，未提交平台',
-      };
-    });
+    const drafts = buildPublishDrafts(db, {store_id:r.store_id,template_id:r.template_id,sku_ids:r.sku_ids});
     return ok(
       c,
       db.update('publish_tasks', r.id, { drafts, status: 'draft_ready' }),
@@ -307,7 +283,7 @@ routes.post(
         });
         if (!stock || stock.available - stock.reserved < r.qty)
           throw badRequest('可用库存不足');
-        postMovement(db, {
+        const issued = postMovement(db, {
           sku_id: r.sku_id,
           warehouse_id: r.source_warehouse_id,
           qty: -r.qty,
@@ -323,6 +299,7 @@ routes.post(
         );
         return db.update('platform_stocking', r.id, {
           status: 'in_transit',
+          unit_cost_cny: issued.cost / r.qty,
           shipped_at: new Date().toISOString(),
         });
       }),
@@ -346,6 +323,7 @@ routes.post(
           warehouse_id: r.warehouse_id,
           qty: r.qty,
           type: 'overseas_in',
+          unit_cost: r.unit_cost_cny ?? undefined,
           ref_type: 'platform_stocking',
           ref_id: r.id,
         });

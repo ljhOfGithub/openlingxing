@@ -202,7 +202,7 @@ const specs: Record<string, BusinessSpec> = {
   },
   patents: {
     title: '外观专利记录检索',
-    desc: '检索已录入的专利记录；当前没有接入专利服务，空列表代表没有本地记录。',
+    desc: '检索本地记录。DEMO 开头的记录为虚构模拟数据，不是真实专利检索结果；当前没有接入专利服务。',
     endpoint: `${base}/patents`,
     perm: 'tools:patent',
     readOnly: true,

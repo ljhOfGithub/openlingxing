@@ -2,6 +2,7 @@ import type { SeedContext, SeedDef } from '../../db/seed.ts';
 import { eachDay, addDays } from '../../../../shared/utils.ts';
 import { estimateFbaFee, estimateReferralFee } from '../../../../shared/fees.ts';
 import { getMarketplace } from '../../../../shared/marketplaces.ts';
+import {reconcileSimulation} from '../../db/simulation.ts';
 
 /**
  * Listing → daily performance (traffic / sales / ads / FBA stock) → orders → customers.
@@ -10,6 +11,7 @@ import { getMarketplace } from '../../../../shared/marketplaces.ts';
  */
 const seed: SeedDef = {
   order: 30,
+  after({db}){reconcileSimulation(db);},
   description: '销售：Listing / 日度表现 / 订单 / 客户',
   ensure(db) {
     const defaults = [

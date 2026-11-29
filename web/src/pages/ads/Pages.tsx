@@ -1,7 +1,16 @@
 import { useLocation } from 'react-router-dom';
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Button, Select, Space, InputNumber, Form, App, Alert } from 'antd';
+import {
+  Button,
+  Select,
+  Space,
+  InputNumber,
+  Form,
+  App,
+  Alert,
+  Input,
+} from 'antd';
 import {
   BusinessPage,
   storeField,
@@ -10,6 +19,10 @@ import {
 import type { FieldDef } from '../../components/fields.ts';
 import { PageContainer } from '../../components/PageContainer.tsx';
 import { ChartCard } from '../../components/ChartCard.tsx';
+import { loadDashboardReport } from './dashboard.ts';
+import { StatCard } from '../../components/StatCard.tsx';
+import { Money, Num, Pct } from '../../components/format.tsx';
+import { useUiStore } from '../../stores/auth.ts';
 import { useOptions } from '../../api/hooks.ts';
 import { api } from '../../api/client.ts';
 import { PermissionGate } from '../../components/PermissionGate.tsx';
@@ -106,7 +119,7 @@ const ruleFields: FieldDef[] = [
 const specs: Record<string, BusinessSpec> = {
   campaigns: {
     title: '广告活动',
-    desc: '管理 SP / SB / SD / DSP 与 SC / VC 广告结构；所有调整只落在本地演示系统。',
+    desc: '管理 SP / SB / SD / DSP 与 SC / VC 广告结构；跨币种复制按系统配置汇率换算预算与竞价，所有调整仅落在本地模拟系统。',
     endpoint: `${base}/campaigns`,
     perm: 'ads:campaign',
     exportable: true,
@@ -125,7 +138,12 @@ const specs: Record<string, BusinessSpec> = {
       choice('ad_type', '广告类型', ['SP', 'SB', 'SD', 'DSP'], 'SP'),
       choice('account_type', '账户类型', ['SC', 'VC'], 'SC'),
       num('daily_budget', '日预算', 20),
-      text('currency', '币种'),
+      {
+        name: 'currency',
+        label: '币种',
+        type: 'text',
+        placeholder: '留空使用店铺币种',
+      },
       choice('status', '状态', ['enabled', 'paused', 'archived'], 'paused'),
     ],
     actions: [
@@ -138,7 +156,7 @@ const specs: Record<string, BusinessSpec> = {
   },
   groups: {
     title: '广告组',
-    desc: '管理活动下的广告组、默认竞价与启停状态。',
+    desc: '管理活动下的广告组、默认竞价与启停状态；金额按所属店铺原币种显示。',
     endpoint: `${base}/groups`,
     perm: 'ads:campaign',
     columns: [
@@ -157,9 +175,24 @@ const specs: Record<string, BusinessSpec> = {
   },
   targets: {
     title: '关键词与投放',
-    desc: '管理关键词、ASIN、分类投放及否定词，支持匹配类型和本地竞价调整。',
+    desc: '管理关键词、ASIN、分类投放及否定词，支持匹配类型、批量启停和本地竞价调整；金额按所属店铺原币种显示。',
     endpoint: `${base}/targets`,
     perm: 'ads:keyword',
+    batchActions: (ctx) =>
+      ['enabled', 'paused'].map((status) => ({
+        label: status === 'enabled' ? '批量启用' : '批量暂停',
+        perm: 'ads:keyword:write',
+        confirm:
+          status === 'enabled' ? '确认启用所选投放？' : '确认暂停所选投放？',
+        onClick: async (rows) => {
+          await api.post(`${base}/targets/batch`, {
+            ids: rows.map((row) => row.id),
+            status,
+          });
+          ctx.setSelected([]);
+          ctx.refetch();
+        },
+      })),
     exportable: true,
     columns: [
       { key: 'target', label: '关键词 / ASIN', width: 240 },
@@ -348,7 +381,13 @@ const specs: Record<string, BusinessSpec> = {
     fields: [
       storeField,
       text('name', '策略名称'),
-      num('target_id', '投放 ID'),
+      {
+        name: 'target_id',
+        label: '广告投放',
+        type: 'remoteSelect',
+        required: true,
+        remote: { endpoint: `${base}/targets`, labelKey: ['target', 'id'] },
+      },
       num('desired_rank', '目标排名', 3),
       num('observed_rank', '观察排名'),
       num('step_pct', '竞价递增比例', 0.1),
@@ -429,52 +468,116 @@ export default function AdPages() {
   );
 }
 function Dashboard() {
+  const storeId = useUiStore((s) => s.storeId);
+  const stores = useOptions('/api/system/stores/options');
   const q = useQuery({
-    queryKey: ['ads-dashboard'],
+    queryKey: ['ads-dashboard', storeId],
     queryFn: () =>
-      api.get<any>('/api/ads/report', { group: 'day', pageSize: 200 }),
+      loadDashboardReport((page) =>
+        api.get('/api/ads/report', { group: 'day', pageSize: 200, page }),
+      ),
   });
+  const grouped = new Map<number, any[]>();
+  for (const row of q.data?.items ?? [])
+    grouped.set(row.store_id, [...(grouped.get(row.store_id) ?? []), row]);
   return (
     <PageContainer
       title="广告仪表盘"
-      desc="查看本地广告日度曝光、点击、花费和销售趋势。"
+      desc="总览金额按系统配置汇率折算CNY；各店铺趋势保留原币种，按日期完整显示。"
+      loading={q.isLoading}
     >
-      <ChartCard
-        title="日度花费与销售额（原币种，按店铺拆分）"
-        loading={q.isLoading}
-        option={{
-          tooltip: { trigger: 'axis' },
-          xAxis: {
-            type: 'category',
-            data: q.data?.items.map((r: any) => r.name),
-          },
-          yAxis: { type: 'value' },
-          series: [
-            {
-              type: 'bar',
-              name: '花费',
-              data: q.data?.items.map((r: any) => r.spend),
-            },
-            {
-              type: 'line',
-              name: '广告销售额',
-              data: q.data?.items.map((r: any) => r.sales),
-            },
-          ],
+      {q.error && (
+        <Alert
+          type="error"
+          showIcon
+          message={(q.error as Error).message}
+          action={<Button onClick={() => void q.refetch()}>重试</Button>}
+        />
+      )}
+      {q.data && (
+        <div className="stat-grid" style={{ marginBottom: 16 }}>
+          <StatCard
+            label="广告花费（CNY）"
+            value={<Money value={q.data.summary.spend} />}
+          />
+          <StatCard
+            label="广告销售额（CNY）"
+            value={<Money value={q.data.summary.sales} />}
+          />
+          <StatCard
+            label="曝光"
+            value={<Num value={q.data.summary.impressions} />}
+          />
+          <StatCard
+            label="点击"
+            value={<Num value={q.data.summary.clicks} />}
+          />
+          <StatCard label="ACOS" value={<Pct value={q.data.summary.acos} />} />
+        </div>
+      )}
+      <div
+        style={{
+          display: 'grid',
+          gridTemplateColumns: 'repeat(auto-fit,minmax(min(100%,480px),1fr))',
+          gap: 16,
         }}
-      />
+      >
+        {[...grouped].map(([id, rows]) => {
+          const ordered = [...rows].sort((a, b) =>
+            a.name.localeCompare(b.name),
+          );
+          const store = stores.options.find((s) => s.value === id)?.raw;
+          return (
+            <ChartCard
+              key={id}
+              title={`${store?.name ?? `店铺 ${id}`} · ${ordered[0]?.currency ?? ''}`}
+              loading={q.isLoading}
+              option={{
+                tooltip: { trigger: 'axis' },
+                legend: { data: ['花费', '广告销售额'] },
+                xAxis: {
+                  type: 'category',
+                  data: ordered.map((row) => row.name),
+                },
+                yAxis: { type: 'value' },
+                series: [
+                  {
+                    type: 'bar',
+                    name: '花费',
+                    data: ordered.map((row) => row.spend),
+                  },
+                  {
+                    type: 'line',
+                    name: '广告销售额',
+                    data: ordered.map((row) => row.sales),
+                  },
+                ],
+              }}
+            />
+          );
+        })}
+      </div>
+      {q.data && !grouped.size && (
+        <Alert type="info" showIcon message="所选店铺暂无广告数据" />
+      )}
     </PageContainer>
   );
 }
+
 function Dayparting() {
   const { message } = App.useApp();
   const [form] = Form.useForm();
   const [revision, setRevision] = useState(0);
+  const storeId = Form.useWatch('store_id', form);
+  const stores = useOptions('/api/system/stores/options');
+  const campaigns = useOptions('/api/ads/campaigns', {
+    params: { store_id: storeId },
+  });
   return (
     <>
       <PageContainer
         title="新建分时策略"
-        desc="按 UTC 0—23 时设置基准竞价倍率；0 代表暂停，重复执行同一时段不会叠加倍率。"
+        desc="按 UTC 0—23 时设置基准竞价倍率；启用后每分钟自动检查，0 代表暂停。重复执行不叠加倍率，恢复时保留手动暂停。"
       >
         <Form
           form={form}
@@ -484,30 +587,28 @@ function Dayparting() {
           <Space wrap>
             <Form.Item
               name="store_id"
-              label="店铺 ID"
+              label="店铺"
               rules={[{ required: true }]}
             >
-              <InputNumber min={1} />
+              <Select
+                style={{ width: 220 }}
+                options={stores.options}
+                onChange={() => form.setFieldValue('campaign_id', undefined)}
+              />
             </Form.Item>
             <Form.Item
               name="campaign_id"
-              label="活动 ID"
+              label="广告活动"
               rules={[{ required: true }]}
             >
-              <InputNumber min={1} />
+              <Select style={{ width: 260 }} options={campaigns.options} />
             </Form.Item>
             <Form.Item
               name="name"
               label="策略名称"
               rules={[{ required: true }]}
             >
-              <Select
-                style={{ width: 180 }}
-                options={[
-                  { value: '工作时段策略', label: '工作时段策略' },
-                  { value: '周末策略', label: '周末策略' },
-                ]}
-              />
+              <Input style={{ width: 220 }} placeholder="输入策略名称" />
             </Form.Item>
           </Space>
           <div
@@ -536,7 +637,7 @@ function Dayparting() {
                     ...(await form.validateFields()),
                     enabled: false,
                   });
-                  message.success('策略已保存，可编辑启用后执行');
+                  message.success('策略已保存，启用后自动按UTC小时执行');
                   setRevision((v) => v + 1);
                 } catch (e) {
                   message.error((e as Error).message);
@@ -552,7 +653,7 @@ function Dayparting() {
         key={revision}
         spec={{
           title: '分时策略',
-          desc: '启用并执行指定 UTC 小时的本地竞价策略。',
+          desc: '启用后每分钟自动检查UTC小时；也可手动执行指定小时进行模拟。',
           endpoint: `${base}/dayparting`,
           perm: 'ads:dayparting',
           disableCreate: true,
@@ -583,7 +684,7 @@ function Amc() {
     <>
       <PageContainer
         title="AMC 事件分析"
-        desc="使用本地匿名演示事件计算六种分析模型，未连接 Amazon AMC。"
+        desc="请先选择店铺，再按该店铺原币种分析本地匿名模拟事件；支持六种模型，未连接 Amazon AMC。"
       >
         <Space>
           <Select
@@ -612,7 +713,7 @@ function Amc() {
           key={`${store}-${model}`}
           spec={{
             title: '分析结果',
-            desc: '只显示汇总统计，不暴露个人信息。',
+            desc: '转化路径和末次触点只使用首次购买前的触点；仅显示汇总统计，不暴露个人信息。',
             endpoint: `${base}/amc/report`,
             params: { store_id: store, model },
             perm: 'ads:amc',
