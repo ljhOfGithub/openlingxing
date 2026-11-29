@@ -1,0 +1,11 @@
+import {defineTable} from '../../db/schema.ts';
+export const tables=[
+ defineTable({name:'cs_messages',columns:{store_id:'INTEGER NOT NULL',order_id:'INTEGER',thread_id:'TEXT NOT NULL',direction:"TEXT NOT NULL DEFAULT 'inbound'",subject:'TEXT NOT NULL',body:'TEXT NOT NULL',buyer_email:'TEXT',status:"TEXT NOT NULL DEFAULT 'unread'",sent_at:'TEXT',replied_at:'TEXT',reply_to:'INTEGER',created_by:'INTEGER',mode:"TEXT NOT NULL DEFAULT 'demo'"},indexes:['store_id,thread_id']}),
+ defineTable({name:'care_rules',columns:{store_id:'INTEGER NOT NULL',name:'TEXT NOT NULL',delay_days:'INTEGER NOT NULL DEFAULT 3',subject:'TEXT NOT NULL',body:'TEXT NOT NULL',enabled:'BOOLEAN NOT NULL DEFAULT 1'}}),
+ defineTable({name:'care_deliveries',columns:{rule_id:'INTEGER NOT NULL',order_id:'INTEGER NOT NULL',message_id:'INTEGER NOT NULL'},unique:[['rule_id','order_id']]}),
+ defineTable({name:'reviews',columns:{store_id:'INTEGER NOT NULL',listing_id:'INTEGER',asin:'TEXT',rating:'INTEGER NOT NULL',title:'TEXT NOT NULL',content:'TEXT NOT NULL',review_date:'TEXT NOT NULL',sentiment:'TEXT',topics:"JSON NOT NULL DEFAULT '[]'",status:"TEXT NOT NULL DEFAULT 'new'"}}),
+ defineTable({name:'buyer_voice',columns:{store_id:'INTEGER NOT NULL',asin:'TEXT NOT NULL',ncx_rate:'REAL NOT NULL DEFAULT 0',orders:'INTEGER NOT NULL DEFAULT 0',returns:'INTEGER NOT NULL DEFAULT 0',health:"TEXT NOT NULL DEFAULT 'good'",reason:'TEXT',date:'TEXT NOT NULL'}}),
+ defineTable({name:'rma_orders',columns:{store_id:'INTEGER NOT NULL',rma_no:'TEXT NOT NULL UNIQUE',order_id:'INTEGER NOT NULL',sku_id:'INTEGER NOT NULL',qty:'REAL NOT NULL',reason:'TEXT NOT NULL',status:"TEXT NOT NULL DEFAULT 'requested'",warehouse_id:'INTEGER',received_at:'TEXT',created_by:'INTEGER'}}),
+ defineTable({name:'cs_tickets',columns:{store_id:'INTEGER NOT NULL',order_id:'INTEGER',subject:'TEXT NOT NULL',description:'TEXT NOT NULL',priority:"TEXT NOT NULL DEFAULT 'normal'",status:"TEXT NOT NULL DEFAULT 'open'",assignee_id:'INTEGER',resolution:'TEXT',resolved_at:'TEXT'}}),
+ defineTable({name:'customer_invoices',columns:{store_id:'INTEGER NOT NULL',order_id:'INTEGER NOT NULL',invoice_no:'TEXT NOT NULL UNIQUE',company:'TEXT NOT NULL',vat_no:'TEXT',address:'TEXT',status:"TEXT NOT NULL DEFAULT 'draft'"}}),
+];
