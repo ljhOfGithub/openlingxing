@@ -78,12 +78,26 @@ export const tables: TableDef[] = [
   }),
   defineTable({
     name: 'overseas_stocking_items',
-    columns: { order_id: 'INTEGER NOT NULL', sku_id: 'INTEGER NOT NULL', qty_planned: 'REAL NOT NULL', qty_shipped: 'REAL NOT NULL DEFAULT 0', qty_received: 'REAL NOT NULL DEFAULT 0', unit_cost: 'REAL NOT NULL DEFAULT 0', allocated_cost: 'REAL NOT NULL DEFAULT 0' },
+    columns: {
+      order_id: 'INTEGER NOT NULL',
+      sku_id: 'INTEGER NOT NULL',
+      qty_planned: 'REAL NOT NULL',
+      qty_shipped: 'REAL NOT NULL DEFAULT 0',
+      qty_received: 'REAL NOT NULL DEFAULT 0',
+      unit_cost: 'REAL NOT NULL DEFAULT 0',
+      allocated_cost: 'REAL NOT NULL DEFAULT 0',
+    },
     indexes: ['order_id', 'sku_id'],
   }),
   defineTable({
     name: 'shipping_events',
-    columns: { ref_type: 'TEXT NOT NULL', ref_id: 'INTEGER NOT NULL', action: 'TEXT NOT NULL', detail: 'TEXT', created_by: 'INTEGER' },
+    columns: {
+      ref_type: 'TEXT NOT NULL',
+      ref_id: 'INTEGER NOT NULL',
+      action: 'TEXT NOT NULL',
+      detail: 'TEXT',
+      created_by: 'INTEGER',
+    },
     indexes: ['ref_type,ref_id'],
   }),
 ];
