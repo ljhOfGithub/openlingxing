@@ -6,6 +6,7 @@ import { readSimulation, saveSimulation } from './storage.ts';
 import { createApp } from '../../../server/src/app.ts';
 import { scheduler } from '../../../server/src/core/jobs.ts';
 import {getBrowserCookie,restoreBrowserCookie} from './auth.ts';
+import {adaptFileResponse} from './files.ts';
 
 (globalThis as any).Buffer = Buffer;
 const scope = globalThis as unknown as {location:Location;postMessage:(message:unknown)=>void;onmessage:((event:MessageEvent)=>void)|null};
@@ -54,7 +55,8 @@ scope.onmessage = (event) => {
       const headers = new Headers(inputHeaders);
       // 浏览器 Request 会过滤 Cookie；使用服务端同样支持的会话 Bearer 传输。
       if (cookie) headers.set('Authorization', `Bearer ${cookie.slice(cookie.indexOf('=') + 1)}`);
-      const response = await app.app.request(path, { method, headers, ...(body?.byteLength ? { body } : {}) });
+      let response = await app.app.request(path, { method, headers, ...(body?.byteLength ? { body } : {}) });
+      response=await adaptFileResponse(method,path,response,url=>app.app.request(url,{headers}));
       cookie=getBrowserCookie();
       if (!['GET','HEAD'].includes(method)) {
         try { await saveSimulation({ database: databaseBytes(), files: exportFiles(), cookie }); }

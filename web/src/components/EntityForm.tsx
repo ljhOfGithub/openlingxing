@@ -123,10 +123,17 @@ function UploadListField({ value, onChange }: { value?: string[]; onChange?: (v:
   return (
     <Upload
       listType="picture-card"
+      accept="image/*"
+      beforeUpload={(file) => {
+        if (file.type.startsWith('image/')) return true;
+        message.error('请选择图片文件');
+        return Upload.LIST_IGNORE;
+      }}
       fileList={(value ?? []).map((url, i) => ({ uid: String(i), url, name: `image-${i}`, status: 'done' as const }))}
+      onPreview={(file) => file.url && Modal.info({ title: '图片预览', icon: null, width: 720, content: <img src={file.url} alt="" style={{ maxWidth: '100%', maxHeight: '70vh', objectFit: 'contain' }} /> })}
       customRequest={async ({ file, onSuccess, onError }) => {
         try {
-          const res = await api.upload<{ url: string }>('/api/files/upload', file as File, { purpose: 'image' });
+          const res = await api.upload<{ url: string }>('/api/files/upload?purpose=image', file as File);
           onChange?.([...(value ?? []), res.url]);
           onSuccess?.(res);
         } catch (err) {

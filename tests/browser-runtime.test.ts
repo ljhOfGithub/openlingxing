@@ -5,11 +5,16 @@ import { initializeSqlite,databaseBytes,DatabaseSync } from '../web/src/demo/sql
 import { createApp,type AppHandle } from '../server/src/app.ts';
 import { randomBytes,scryptSync } from '../web/src/demo/crypto.ts';
 import {getBrowserCookie} from '../web/src/demo/auth.ts';
+import {adaptFileResponse} from '../web/src/demo/files.ts';
 const nativeRequire=createRequire(import.meta.url);
 const nativeFs=nativeRequire('node:fs');
 const nativeCrypto=nativeRequire('node:crypto');
 let h:AppHandle; let cookie=''; const originalBuffer=globalThis.Buffer;
-const req=async(method:string,path:string,body?:unknown)=>h.app.request(path,{method,headers:{...(cookie?{Authorization:`Bearer ${cookie.slice(cookie.indexOf('=')+1)}`} : {}),'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});
+const req=async(method:string,path:string,body?:unknown):Promise<Response>=>{
+  const headers={...(cookie?{Authorization:`Bearer ${cookie.slice(cookie.indexOf('=')+1)}`} : {}),...(body instanceof FormData?{}:{'Content-Type':'application/json'})};
+  const response=await h.app.request(path,{method,headers,body:body===undefined?undefined:body instanceof FormData?body:JSON.stringify(body)});
+  return adaptFileResponse(method,path,response,url=>h.app.request(url,{headers}));
+};
 beforeAll(async()=>{
   (globalThis as any).Buffer=BrowserBuffer;
   const root=new URL('../',import.meta.url);
@@ -23,6 +28,18 @@ beforeAll(async()=>{
 });
 afterAll(()=>{h?.close();globalThis.Buffer=originalBuffer;});
 describe('浏览器 SQLite 与实际业务运行时',()=>{
+  it('图片上传可直接预览、保存到产品并保留原文件字节',async()=>{
+    const svg='<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="blue"/></svg>';
+    const body=new FormData();body.append('file',new Blob([svg],{type:'image/svg+xml'}),'preview.svg');
+    const response=await req('POST','/api/files/upload?purpose=image',body);expect(response.status).toBe(200);
+    const {data}=await response.json() as {data:{id:number;url:string}};
+    expect(data.url).toBe(`data:image/svg+xml;base64,${BrowserBuffer.from(svg).toString('base64')}`);
+    expect(await(await req('GET',`/api/files/${data.id}`)).text()).toBe(svg);
+    const product=h.db.find<any>('products',{limit:1})[0];
+    expect((await req('PUT',`/api/catalog/products/${product.id}`,{images:[data.url]})).status).toBe(200);
+    const saved=await(await req('GET',`/api/catalog/products/${product.id}`)).json() as {data:{images:string[]}};
+    expect(saved.data.images).toEqual([data.url]);
+  });
   it('套餐字段在 WASM 中保持可渲染的数组类型',async()=>{
     const response=await req('GET','/api/system/subscription');expect(response.status).toBe(200);
     const {data}=await response.json() as {data:{plans:Array<{features:unknown;is_current:boolean}>;current:{addons:unknown}}};expect(data.plans.length).toBeGreaterThan(0);
