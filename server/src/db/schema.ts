@@ -67,7 +67,7 @@ export function createTableSql(def: TableDef): string {
 export function indexSql(def: TableDef): string[] {
   const out: string[] = [];
   for (const idx of def.indexes ?? []) {
-    if (/^CREATE/i.test(idx)) out.push(idx.replace(/IF NOT EXISTS/i, '').replace(/^CREATE\s+(UNIQUE\s+)?INDEX/i, (m, u) => `CREATE ${u ?? ''}INDEX IF NOT EXISTS`));
+    if (/^CREATE\s+(UNIQUE\s+)?INDEX/i.test(idx)) out.push(idx.replace(/IF NOT EXISTS/i, '').replace(/^CREATE\s+(UNIQUE\s+)?INDEX/i, (m, u) => `CREATE ${u ?? ''}INDEX IF NOT EXISTS`));
     else {
       const uniq = idx.startsWith('!') ? 'UNIQUE ' : '';
       const cols = uniq ? idx.slice(1) : idx;

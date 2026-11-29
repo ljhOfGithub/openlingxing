@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { App, Button, Form, Input, InputNumber, Modal, Select, Space, Table, Tag } from 'antd';
+import { App, Button, Form, Input, Modal, Select, Space, Table, Tag } from 'antd';
 import type { ColumnType } from 'antd/es/table';
 import { PlusOutlined, TruckOutlined } from '@ant-design/icons';
 import { ResourcePage, type ResourceContext } from '../../components/ResourcePage.tsx';
@@ -10,6 +10,7 @@ import { PermissionGate } from '../../components/PermissionGate.tsx';
 import { useOptions } from '../../api/hooks.ts';
 import { api } from '../../api/client.ts';
 import { DOC_STATUS, dictOptions } from '@shared/dicts/inventory';
+import { LineItemsEditor } from '../../components/LineItemsEditor.tsx';
 
 export type DocKind = 'stock-in' | 'stock-out' | 'adjustment' | 'transfer';
 
@@ -49,28 +50,6 @@ export const DOC_META: Record<DocKind, { path: string; title: string; prefix: st
   adjustment: { path: '/api/inventory/adjustment-orders', title: '库存调整单', prefix: 'TZ', categories: [{ value: 'damage', label: '损坏' }, { value: 'loss', label: '丢失' }, { value: 'system', label: '系统校正' }, { value: 'other', label: '其他' }], reasons: ['运输破损', '盘点差异校正', '系统数量校正'], signed: true },
   transfer: { path: '/api/inventory/transfer-orders', title: '调拨单', prefix: 'DB', categories: [{ value: 'transfer', label: '仓间调拨' }, { value: 'overseas', label: '海外仓备货' }, { value: 'other', label: '其他' }], reasons: ['仓间调拨', '海外仓备货'], signed: false },
 };
-
-/** 可编辑的商品明细（新建 / 编辑单据） */
-function ItemsEditor({ value, onChange, showCost, showReason }: { value?: DocItem[]; onChange?: (v: DocItem[]) => void; showCost: boolean; showReason: boolean }) {
-  const items = value ?? [];
-  const skus = useOptions<{ id: number; sku: string; name: string; unit_cost: number }>('/api/catalog/skus/options', { valueKey: 'id', labelKey: ['sku', 'name'], params: { limit: 500 } });
-  const update = (i: number, patch: Partial<DocItem>) => onChange?.(items.map((it, idx) => (idx === i ? { ...it, ...patch } : it)));
-  const columns: ColumnType<DocItem>[] = [
-    { title: 'SKU', dataIndex: 'sku_id', width: 260, render: (v: number | undefined, row: DocItem, i: number) => <Select showSearch optionFilterProp="label" loading={skus.isLoading} value={v} style={{ width: '100%' }} options={skus.options} onChange={(id) => { const raw = skus.data.find((s) => s.id === id) as { id: number; unit_cost: number } | undefined; update(i, { sku_id: id, unit_cost: raw?.unit_cost, sku: undefined }); }} placeholder="选择 SKU" /> },
-    { title: '数量', dataIndex: 'qty', width: 140, render: (v: number | undefined, _row: DocItem, i: number) => <InputNumber min={showReason ? undefined : 0.0001} value={v} onChange={(q) => update(i, { qty: Number(q) })} style={{ width: '100%' }} placeholder={showReason ? '正=盘盈 负=盘亏' : '数量'} /> },
-    ...(showCost ? [{ title: '单位成本 (CNY)', dataIndex: 'unit_cost', width: 140, render: (v: number | undefined, _row: DocItem, i: number) => <InputNumber min={0} step={0.01} value={v} onChange={(c) => update(i, { unit_cost: Number(c) })} style={{ width: '100%' }} /> } as ColumnType<DocItem>] : []),
-    ...(showReason ? [{ title: '原因', dataIndex: 'reason', render: (v: string | undefined, _row: DocItem, i: number) => <Input value={v} onChange={(e) => update(i, { reason: e.target.value })} placeholder="原因" /> } as ColumnType<DocItem>] : []),
-    { title: '', width: 60, render: (_: unknown, __: DocItem, i: number) => <Button type="link" danger size="small" onClick={() => onChange?.(items.filter((_, idx) => idx !== i))}>删除</Button> },
-  ];
-  return (
-    <div>
-      <Table<DocItem> rowKey={(_, i) => String(i)} size="small" dataSource={items} columns={columns} pagination={false} locale={{ emptyText: '暂无商品' }} />
-      <Button type="dashed" block icon={<PlusOutlined />} style={{ marginTop: 8 }} onClick={() => onChange?.([...items, { sku_id: 0 as number, qty: 0 }])}>
-        添加商品
-      </Button>
-    </div>
-  );
-}
 
 export function StockDocPage({ kind }: { kind: DocKind }) {
   const meta = DOC_META[kind];
@@ -235,7 +214,7 @@ export function StockDocPage({ kind }: { kind: DocKind }) {
             </Form.Item>
           </Space>
           <Form.Item name="items" label="商品明细" rules={[{ required: true, message: '请添加商品' }]}>
-            <ItemsEditor showCost={kind === 'stock-in' || kind === 'transfer'} showReason={kind === 'adjustment'} />
+            <LineItemsEditor costField={kind === 'stock-in' || kind === 'transfer' ? 'unit_cost' : undefined} costFromSku={false} showReason={kind === 'adjustment'} />
           </Form.Item>
           <Form.Item name="notes" label="备注">
             <Input.TextArea rows={2} />
