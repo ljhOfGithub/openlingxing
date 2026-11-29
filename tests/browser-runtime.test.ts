@@ -23,6 +23,12 @@ beforeAll(async()=>{
 });
 afterAll(()=>{h?.close();globalThis.Buffer=originalBuffer;});
 describe('浏览器 SQLite 与实际业务运行时',()=>{
+  it('套餐字段在 WASM 中保持可渲染的数组类型',async()=>{
+    const response=await req('GET','/api/system/subscription');expect(response.status).toBe(200);
+    const {data}=await response.json() as {data:{plans:Array<{features:unknown;is_current:boolean}>;current:{addons:unknown}}};expect(data.plans.length).toBeGreaterThan(0);
+    for(const plan of data.plans){expect(Array.isArray(plan.features)).toBe(true);expect(typeof plan.is_current).toBe('boolean');}
+    expect(Array.isArray(data.current.addons)).toBe(true);
+  });
   it('密码算法与 Node 一致且支持 URL安全令牌',()=>{
     expect(scryptSync('admin123','test-salt',64).toString('hex')).toBe(nativeCrypto.scryptSync('admin123','test-salt',64).toString('hex'));
     expect(randomBytes(32).toString('base64url')).toMatch(/^[A-Za-z0-9_-]+$/);
