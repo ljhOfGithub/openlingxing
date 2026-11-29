@@ -104,15 +104,15 @@ export function useGet<T>(path: string, params?: Record<string, QueryValue>, ena
 export function useOptions<T extends Record<string, unknown>>(path: string, opts: { valueKey?: keyof T & string; labelKey?: keyof T & string | string[]; params?: Record<string, QueryValue>; enabled?: boolean } = {}) {
   const valueKey = opts.valueKey ?? 'id';
   const labelKey = opts.labelKey ?? 'name';
-  const q = useGet<T[]>(path, opts.params, opts.enabled ?? true);
+  const q = useGet<T[] | PageData<T>>(path, opts.params, opts.enabled ?? true);
   const options = useMemo(
     () =>
-      (q.data ?? []).map((item) => ({
+      (Array.isArray(q.data) ? q.data : q.data?.items ?? []).map((item) => ({
         value: item[valueKey] as string | number,
         label: Array.isArray(labelKey) ? labelKey.map((k) => String(item[k] ?? '')).filter(Boolean).join(' · ') : String(item[labelKey] ?? ''),
         raw: item,
       })),
     [q.data, valueKey, labelKey],
   );
-  return { options, isLoading: q.isLoading, data: q.data ?? [] };
+  return { options, isLoading: q.isLoading, data: Array.isArray(q.data) ? q.data : q.data?.items ?? [], refetch: q.refetch };
 }

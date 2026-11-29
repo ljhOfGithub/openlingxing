@@ -20,6 +20,7 @@ interface UserRow {
 }
 
 function toAuthUser(row: UserRow, via: AuthUser['via']): AuthUser {
+  const permissions = maybeJson<string[]>(row.permissions, []);
   return {
     id: row.id,
     username: row.username,
@@ -28,11 +29,11 @@ function toAuthUser(row: UserRow, via: AuthUser['via']): AuthUser {
     role_id: row.role_id,
     role_code: row.role_code,
     role_name: row.role_name,
-    permissions: maybeJson<string[]>(row.permissions, []),
+    permissions,
     data_scope: maybeJson<Record<string, unknown>>(row.data_scope, {}),
     dept_id: row.dept_id,
     title: row.title,
-    is_admin: row.role_code === 'admin' || row.permissions.includes('*'),
+    is_admin: row.role_code === 'admin' || permissions.includes('*'),
     via,
   };
 }

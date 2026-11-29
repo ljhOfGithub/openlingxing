@@ -1,5 +1,6 @@
 # dependencies
 node_modules/
+/node_modules
 
 # build output
 web/dist/
@@ -31,3 +32,5 @@ screenshots/
 .idea/
 .vscode/
 *.swp
+
+/artifacts/

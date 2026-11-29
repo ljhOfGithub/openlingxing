@@ -1,0 +1,17 @@
+services:
+  openlingxing:
+    build: .
+    ports:
+      - "${PORT:-8787}:8787"
+    environment:
+      OLX_ADMIN_USERNAME: ${OLX_ADMIN_USERNAME:-admin}
+      OLX_ADMIN_PASSWORD: ${OLX_ADMIN_PASSWORD:-admin123}
+      OLX_SEED_DEMO: ${OLX_SEED_DEMO:-true}
+      OLX_AI_API_KEY: ${OLX_AI_API_KEY:-}
+      OLX_AI_BASE_URL: ${OLX_AI_BASE_URL:-https://api.openai.com/v1}
+      OLX_AI_MODEL: ${OLX_AI_MODEL:-gpt-4o-mini}
+    volumes:
+      - openlingxing-data:/app/data
+    restart: unless-stopped
+volumes:
+  openlingxing-data:

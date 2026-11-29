@@ -169,7 +169,7 @@ export function ResourcePage<T extends object>(props: ResourcePageProps<T>) {
 
   const keyedColumns = useMemo(() => {
     const cols: SortableColumn<T>[] = [...columns];
-    if (rowActions && !hideDefaultActions) {
+    if (rowActions) {
       cols.push({
         title: '操作',
         key: '__actions',
@@ -177,7 +177,7 @@ export function ResourcePage<T extends object>(props: ResourcePageProps<T>) {
         width: actionsColumnWidth,
         render: (_: unknown, row: T) => {
           const actions = [...(rowActions?.(row, ctx) ?? [])].filter((a) => !a.hidden && (!a.perm || useCanFor(a.perm)));
-          if (!hideDefaultActions && canEdit && formFields) actions.push({ label: '编辑', onClick: (r) => ctx.openEdit(r) });
+          if (!hideDefaultActions && !disableEdit && canEdit && formFields) actions.push({ label: '编辑', onClick: (r) => ctx.openEdit(r) });
           if (!hideDefaultActions && canDelete && !disableDelete) actions.push({ label: '删除', danger: true, perm: deletePerm ?? writePerm ?? perm, confirm: '确认删除这条记录？', onClick: (r) => ctx.remove(r) });
           return (
             <Space size={4} wrap onClick={(e) => e.stopPropagation()}>

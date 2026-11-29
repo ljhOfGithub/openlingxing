@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { cloneElement, isValidElement, useEffect, useMemo, useState, type ReactElement, type ReactNode } from 'react';
 import { App, Col, DatePicker, Form, Input, InputNumber, Modal, Radio, Row, Select, Switch, Upload } from 'antd';
 import { PlusOutlined } from '@ant-design/icons';
 import dayjs from 'dayjs';
@@ -53,7 +53,19 @@ function RadioGroup({ options }: { options: OptionDef[] }) {
   return <Radio.Group optionType="button" buttonStyle="solid" size="small" options={options} />;
 }
 
-export function FieldControl({ field, mode, editing }: { field: FieldDef; mode: 'create' | 'edit'; editing?: boolean }) {
+interface FieldControlProps {
+  field: FieldDef;
+  mode: 'create' | 'edit';
+  editing?: boolean;
+  [key: string]: unknown;
+}
+
+export function FieldControl({ field, mode, editing, ...controlProps }: FieldControlProps) {
+  const control = renderFieldControl({ field, mode, editing });
+  return isValidElement(control) ? cloneElement(control as ReactElement<Record<string, unknown>>, controlProps) : control;
+}
+
+function renderFieldControl({ field, mode, editing }: { field: FieldDef; mode: 'create' | 'edit'; editing?: boolean }) {
   if (field.mode && field.mode !== 'both' && field.mode !== mode) return null;
   switch (field.type) {
     case 'textarea':
@@ -84,12 +96,13 @@ export function FieldControl({ field, mode, editing }: { field: FieldDef; mode: 
   }
 }
 
-function RemoteField({ field }: { field: FieldDef }) {
+function RemoteField({ field, ...controlProps }: { field: FieldDef; [key: string]: unknown }) {
   const remote = field.remote ?? { endpoint: '/api/system/stores/options' };
   const [keyword, setKeyword] = useState('');
   const { options, isLoading } = useOptions(remote.endpoint, { valueKey: remote.valueKey, labelKey: remote.labelKey, params: remote.search ? { keyword, limit: 50, ...remote.params } : remote.params });
   return (
     <Select
+      {...controlProps}
       showSearch
       loading={isLoading}
       filterOption={!remote.search}

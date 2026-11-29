@@ -43,9 +43,10 @@ interface Notification {
 }
 
 function useVisibleRoutes() {
+  const user = useAuthStore((s) => s.user);
   const hasPerm = useAuthStore((s) => s.hasPerm);
   const can = useAuthStore((s) => s.can);
-  return useMemo(() => allRoutes.filter((r) => !r.hideInMenu && (!r.perm || hasPerm(r.perm))), [hasPerm]);
+  return useMemo(() => allRoutes.filter((r) => !r.hideInMenu && (!r.perm || hasPerm(r.perm))), [hasPerm, user]);
 }
 
 function buildMenuItems(routes: typeof allRoutes): MenuProps['items'] {
