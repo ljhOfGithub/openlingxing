@@ -61,7 +61,7 @@ function buildMenuItems(routes: typeof allRoutes): MenuProps['items'] {
     const children = tops.map((r) => {
       const nested = list.filter((x) => x.parent === r.path);
       const Icon = r.icon ?? GROUP_MAP[g.key].icon;
-      if (nested.length) return { key: r.path, label: r.name, icon: <Icon />, children: nested.map((n) => ({ key: n.path, label: n.name, icon: n.icon ? <n.icon /> : null })) };
+      if (nested.length) return { key: `submenu:${r.path}`, label: r.name, icon: <Icon />, children: [{ key: r.path, label: r.name, icon: <Icon /> }, ...nested.map((n) => ({ key: n.path, label: n.name, icon: n.icon ? <n.icon /> : null }))] };
       return { key: r.path, label: r.name, icon: <Icon /> };
     });
     if (g.key === 'home') items.push(...children);
@@ -194,9 +194,17 @@ export function AppShell() {
     setDrawerOpen(false);
   }, [location.pathname]);
 
-  // keep menu "open" state for nested groups: expand the group of the active route
   const active = findRoute(location.pathname);
-  const openKeys = active ? [`group:${active.group}`, ...(active.parent ? [active.parent] : [])] : [];
+  const activeMenuParent = active?.parent ?? (routes.some((r) => r.parent === active?.path) ? active?.path : undefined);
+  const routeOpenKeys = () => active ? [`group:${active.group}`, ...(activeMenuParent ? [`submenu:${activeMenuParent}`] : [])] : [];
+  const [openKeys, setOpenKeys] = useState<string[]>(routeOpenKeys);
+  const [popupKeys, setPopupKeys] = useState<string[]>([]);
+  const menuCollapsed = collapsed && !isMobile;
+  // 路由变化时展开父级；平时保留用户点击产生的展开、收起状态。
+  useEffect(() => {
+    setOpenKeys(routeOpenKeys());
+    setPopupKeys([]);
+  }, [location.pathname]);
   const selectedKey = active?.parent ? active.path : active?.path ?? location.pathname;
 
   const breadcrumb = useMemo(() => {
@@ -256,7 +264,7 @@ export function AppShell() {
           </div>
         )}
       </div>
-      <Menu theme="dark" mode="inline" items={menuItems} selectedKeys={[selectedKey]} openKeys={collapsed ? [] : openKeys} onClick={({ key }) => !key.startsWith('group:') && navigate(key)} style={{ borderInlineEnd: 0 }} />
+      <Menu theme="dark" mode="inline" items={menuItems} selectedKeys={[selectedKey]} openKeys={menuCollapsed ? popupKeys : openKeys} onOpenChange={menuCollapsed ? setPopupKeys : setOpenKeys} onClick={({ key }) => !key.startsWith('group:') && navigate(key)} style={{ borderInlineEnd: 0 }} />
       <div className="sider-footer">{(!collapsed || isMobile) && <span>v0.1.0 · 开源跨境 ERP</span>}</div>
     </Sider>
   );

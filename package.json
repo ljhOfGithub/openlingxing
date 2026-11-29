@@ -64,6 +64,7 @@
     "@types/sql.js": "1.16.1",
     "@vitejs/plugin-react": "^6.3.0",
     "concurrently": "^9.2.1",
+    "jsdom": "^29.1.1",
     "playwright": "^1.65.1",
     "typescript": "~5.9.3",
     "vite": "^8.4.0",
