@@ -20,17 +20,17 @@ export default function SubscriptionPage() {
   const { message, modal } = App.useApp();
   const switchPlan = (plan: Plan) =>
     modal.confirm({
-      title: `切换到「${plan.name}」？`,
-      content: `月费 ¥${plan.price_monthly.toLocaleString()}，含 ${plan.seats_included} 个账号。切换立即生效。`,
+      title: `模拟切换到「${plan.name}」？`,
+      content: `示例月费 ¥${plan.price_monthly.toLocaleString()}，含 ${plan.seats_included} 个账号。仅更新本地配置，不会实际扣费。`,
       onOk: async () => {
         await api.put('/api/system/subscription', { plan_code: plan.code, seats: plan.seats_included });
-        message.success('套餐已切换');
+        message.success('模拟套餐已切换');
         q.refetch();
       },
     });
   const usage = q.data?.usage;
   return (
-    <PageContainer title="订阅套餐" desc="按账号数与订单量计费；自托管部署可自由切换套餐">
+    <PageContainer title="订阅套餐" desc="本地套餐演示：切换仅更新账号与订单额度配置，不会实际扣费。">
       <div className="stat-grid" style={{ marginBottom: 16 }}>
         <div className="stat-card"><div className="accent" style={{ background: '#2563eb' }} /><div className="label">当前套餐</div><div className="value">{q.data?.plans.find((p) => p.code === q.data?.current?.plan_code)?.name ?? '-'}<span style={{ fontSize: 12, fontWeight: 400, marginLeft: 8 }}>{q.data?.current?.status === 'active' ? <Tag color="green">生效中</Tag> : null}</span></div><div className="sub"><span className="muted">下次续费 {q.data?.current?.renews_at ?? '-'}</span></div></div>
         <div className="stat-card"><div className="accent" style={{ background: '#8b5cf6' }} /><div className="label">已用账号</div><div className="value">{usage?.seats_used ?? 0} <span style={{ fontSize: 13, fontWeight: 400 }}>/ {usage?.seats_limit ?? 0}</span></div></div>
@@ -47,7 +47,7 @@ export default function SubscriptionPage() {
             </ul>
             <PermissionGate perm="system:subscription:write">
               <Button type={plan.is_current ? 'default' : 'primary'} block disabled={plan.is_current} onClick={() => switchPlan(plan)}>
-                {plan.is_current ? '使用中' : '切换到该套餐'}
+                {plan.is_current ? '使用中' : '模拟切换套餐'}
               </Button>
             </PermissionGate>
           </Card>

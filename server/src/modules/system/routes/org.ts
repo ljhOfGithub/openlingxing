@@ -294,8 +294,8 @@ org.put('/notification-settings/:event', requirePerm('system:notification_settin
 
 org.get('/subscription', requirePerm('system:subscription:read'), (c) => {
   const db = c.get('db');
-  const plans = db.all('SELECT * FROM subscription_plans ORDER BY price_monthly');
-  const current = db.get('SELECT * FROM subscriptions ORDER BY id DESC LIMIT 1');
+  const plans = db.find('subscription_plans', { orderBy: ['price_monthly'] });
+  const current = db.find('subscriptions', { orderBy: ['-id'], limit: 1 })[0];
   const seats_used = db.count('users', { status: 'active' });
   const month = new Date().toISOString().slice(0, 7);
   const orders_month = db.has('orders') ? db.get<{ n: number }>("SELECT COUNT(*) AS n FROM orders WHERE substr(purchase_date, 1, 7) = ?", month)?.n ?? 0 : 0;
@@ -313,7 +313,7 @@ org.put('/subscription', requirePerm('system:subscription:write'), async (c) => 
   const payload = { plan_code: body.plan_code, seats: body.seats, status: 'active', started_at: new Date().toISOString().slice(0, 10), renews_at: new Date(Date.now() + 30 * 86400_000).toISOString().slice(0, 10), billing_contact: body.billing_contact ?? null };
   if (existing) db.update('subscriptions', existing.id, payload);
   else db.insert('subscriptions', payload);
-  return ok(c, db.get('SELECT * FROM subscriptions ORDER BY id DESC LIMIT 1'));
+  return ok(c, db.find('subscriptions', { orderBy: ['-id'], limit: 1 })[0]);
 });
 
 org.post('/subscription/notify-test', requirePerm('system:subscription:read'), (c) => {
